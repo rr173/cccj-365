@@ -1,0 +1,228 @@
+"""SQLite persistence for the manager service.
+
+Every state transition that has an externally-visible semantic meaning
+(request registration, ACK, publication, switch, rollback, connection
+lifecycle) is written here before the corresponding action happens.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Optional
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS instances(
+    id              TEXT PRIMARY KEY,
+    version         TEXT NOT NULL,
+    role            TEXT NOT NULL,            -- 'active' | 'trial'
+    state           TEXT NOT NULL,            -- running|draining|crashed|exited|cancelled
+    pid             INTEGER,
+    start_time      REAL,
+    token           TEXT NOT NULL,
+    control_path    TEXT NOT NULL,
+    probe_host      TEXT,
+    probe_port      INTEGER,
+    created_at      REAL NOT NULL,
+    exited_at       REAL,
+    exit_code       INTEGER,
+    note            TEXT
+);
+CREATE TABLE IF NOT EXISTS publishes(
+    id           TEXT PRIMARY KEY,
+    version      TEXT NOT NULL,
+    trial_id     TEXT NOT NULL,
+    required     INTEGER NOT NULL,
+    probe_count  INTEGER NOT NULL DEFAULT 0,
+    state        TEXT NOT NULL,               -- probing|switched|cancelled
+    created_at   REAL NOT NULL,
+    switched_at  REAL,
+    cancelled_at REAL
+);
+CREATE TABLE IF NOT EXISTS switches(
+    id          TEXT PRIMARY KEY,
+    from_version TEXT,
+    to_version  TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    kind        TEXT NOT NULL,                -- 'publish' | 'rollback'
+    at          REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connections(
+    id           TEXT PRIMARY KEY,
+    instance_id  TEXT NOT NULL,
+    version      TEXT NOT NULL,
+    accepted_at  REAL NOT NULL,
+    closed_at    REAL,
+    state        TEXT NOT NULL,               -- open|closed|crashed
+    peer         TEXT
+);
+CREATE TABLE IF NOT EXISTS requests(
+    id             TEXT PRIMARY KEY,
+    conn_id        TEXT NOT NULL,
+    instance_id    TEXT NOT NULL,
+    version        TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    registered_at  REAL NOT NULL,
+    completed_at   REAL,
+    acked_at       REAL,
+    acked          INTEGER NOT NULL DEFAULT 0,
+    paused         INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS paused_requests(
+    request_id TEXT PRIMARY KEY,
+    held_at    REAL NOT NULL,
+    released_at REAL
+);
+"""
+
+
+def now() -> float:
+    return time.time()
+
+
+class DB:
+    """Thin serialized wrapper around a single SQLite connection."""
+
+    def __init__(self, path: str):
+        self.path = path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    # -- generic helpers --------------------------------------------------
+    def query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return list(self.conn.execute(sql, args).fetchall())
+
+    def one(self, sql: str, args: tuple = ()) -> Optional[sqlite3.Row]:
+        with self._lock:
+            return self.conn.execute(sql, args).fetchone()
+
+    def execute(self, sql: str, args: tuple = ()) -> None:
+        with self._lock:
+            self.conn.execute(sql, args)
+
+    def tx(self, fn):
+        """Run fn() inside an immediate write transaction with the lock."""
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = fn(self.conn)
+                self.conn.execute("COMMIT")
+                return result
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    # -- meta -------------------------------------------------------------
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        row = self.one("SELECT value FROM meta WHERE key=?", (key,))
+        if row is None:
+            return default
+        return json.loads(row["value"])
+
+    def set_meta(self, key: str, value: Any) -> None:
+        self.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value)),
+        )
+
+    # -- instances --------------------------------------------------------
+    def insert_instance(self, r: dict) -> None:
+        self.execute(
+            "INSERT INTO instances(id,version,role,state,pid,start_time,token,"
+            "control_path,probe_host,probe_port,created_at,note) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                r["id"], r["version"], r["role"], r["state"], r.get("pid"),
+                r.get("start_time"), r["token"], r["control_path"],
+                r.get("probe_host"), r.get("probe_port"), r["created_at"],
+                r.get("note"),
+            ),
+        )
+
+    def update_instance(self, instance_id: str, **fields) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.execute(
+            f"UPDATE instances SET {cols} WHERE id=?",
+            (*fields.values(), instance_id),
+        )
+
+    def get_instance(self, instance_id: str) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM instances WHERE id=?", (instance_id,))
+
+    def instances_by_version(self, version: str) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM instances WHERE version=? ORDER BY created_at", (version,)
+        )
+
+    def running_instances(self) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM instances WHERE state IN ('running','draining') "
+            "ORDER BY created_at"
+        )
+
+    # -- publishes --------------------------------------------------------
+    def insert_publish(self, r: dict) -> None:
+        self.execute(
+            "INSERT INTO publishes(id,version,trial_id,required,probe_count,"
+            "state,created_at) VALUES(?,?,?,?,?,?,?)",
+            (r["id"], r["version"], r["trial_id"], r["required"],
+             r.get("probe_count", 0), r["state"], r["created_at"]),
+        )
+
+    def get_publish(self, publish_id: str) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM publishes WHERE id=?", (publish_id,))
+
+    def active_publish(self) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM publishes WHERE state='probing' ORDER BY created_at DESC LIMIT 1")
+
+    # -- connections / requests ------------------------------------------
+    def insert_connection(self, r: dict) -> None:
+        self.execute(
+            "INSERT INTO connections(id,instance_id,version,accepted_at,state,peer) "
+            "VALUES(?,?,?,?,?,?)",
+            (r["id"], r["instance_id"], r["version"], r["accepted_at"],
+             r["state"], r.get("peer")),
+        )
+
+    def insert_request(self, r: dict) -> None:
+        self.execute(
+            "INSERT INTO requests(id,conn_id,instance_id,version,content,"
+            "registered_at,paused) VALUES(?,?,?,?,?,?,?)",
+            (r["id"], r["conn_id"], r["instance_id"], r["version"],
+             r["content"], r["registered_at"], 1 if r.get("paused") else 0),
+        )
+
+    def get_request(self, request_id: str) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM requests WHERE id=?", (request_id,))
+
+    def open_connections_of(self, instance_id: str) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM connections WHERE instance_id=? AND state='open'",
+            (instance_id,),
+        )
+
+    def unacked_requests_of(self, instance_id: str) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM requests WHERE instance_id=? AND acked=0 ORDER BY registered_at",
+            (instance_id,),
+        )
