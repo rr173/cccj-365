@@ -40,6 +40,26 @@ def step(n: int, title: str) -> None:
     print(f"\n=== ({n}) {title} ===")
 
 
+def reap_state_dir(state_dir: Path) -> None:
+    """Kill only the worker incarnations recorded in this state dir."""
+    import sqlite3
+    sys.path.insert(0, str(PROJECT))
+    from common import proc_start_time
+    db = Path(state_dir) / "manager.sqlite3"
+    if not db.exists():
+        return
+    conn = sqlite3.connect(db)
+    for pid, st in conn.execute(
+        "SELECT pid, start_time FROM instances WHERE pid IS NOT NULL"
+    ):
+        if proc_start_time(pid) == st:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    conn.close()
+
+
 def main() -> int:
     workdir = Path(tempfile.mkdtemp(prefix="live-reload-demo-"))
     sd = workdir / "state"
@@ -226,6 +246,46 @@ def main() -> int:
                         except OSError:
                             pass
                 conn.close()
+
+        # ---- (7) persistent background jobs -------------------------------
+        step(7, "background jobs: receipt after commit, retry on death, shared quota")
+        jsd = workdir / "job-state"
+        jmp = start_manager(jsd, required_probes=1)
+        try:
+            japi = jmp.http
+            # Accepted with no worker at all: the receipt exists because the
+            # job row is already committed; the job waits durably.
+            early = japi.post("/jobs", json={"id": "demo-early", "content": "hello"})
+            print("accept with no worker ->", early.status_code, early.json()["status"])
+            japi.post("/activate", json={"version": "v1"}).raise_for_status()
+            wait_until(lambda: japi.get("/jobs/demo-early").json()["status"]
+                       == "succeeded", label="job ran after activation")
+            print("job result after activation ->", japi.get("/jobs/demo-early").json()["result"])
+            # Lost receipt -> resubmission is idempotent, not a second run.
+            again = japi.post("/jobs", json={"id": "demo-early", "content": "hello"})
+            print("resubmit same params ->", again.status_code,
+                  "created:", again.json()["created"])
+            conflict = japi.post("/jobs", json={"id": "demo-early", "content": "other"})
+            print("resubmit different content ->", conflict.status_code)
+
+            # Jobs and TCP requests share one quota; arrival order decides.
+            japi.put("/quota/config",
+                     json={"groups": {"default": 1}, "global_limit": 1}).raise_for_status()
+            japi.post("/jobs", json={"id": "demo-quota-job", "content": "slow:job"})
+            jc = BizClient(jmp.front_port, timeout=30)
+            jc.send_raw({"id": "demo-tcp", "content": "quick"})
+            wait_until(lambda: "demo-tcp" in
+                       [r["id"] for r in japi.get("/quota/waiting").json()],
+                       label="tcp waits behind job")
+            print("tcp waits while job holds the single slot; in_use:",
+                  japi.get("/quota").json()["global"]["in_use"])
+            wait_until(lambda: japi.get("/jobs/demo-quota-job").json()["status"]
+                       == "succeeded", timeout=20, label="job done")
+            print("tcp reply after job released its slot ->", jc.read_line(timeout=15))
+            jc.close()
+        finally:
+            jmp.stop()
+            reap_state_dir(jsd)
 
         print("\nALL DEMO SCENARIOS COMPLETED")
         print("inspect durable state:", sd / "manager.sqlite3")

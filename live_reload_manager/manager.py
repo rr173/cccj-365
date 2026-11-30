@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, StrictInt
 
 from common import proc_start_time, recv_msg, send_msg
@@ -43,6 +43,11 @@ from presets import PRESETS, get_preset
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKER_SCRIPT = os.path.join(PROJECT_DIR, "worker.py")
+
+# A background job may be attempted at most twice: the first attempt is
+# requeued once if its process dies before the result is durable; a second
+# death is final.
+MAX_JOB_ATTEMPTS = 2
 
 
 # -----------------------------------------------------------------------
@@ -74,6 +79,12 @@ class QuotaConfigBody(BaseModel):
 
 class GroupLimitBody(BaseModel):
     limit: StrictInt
+
+
+class JobBody(BaseModel):
+    id: str
+    content: str
+    group: Optional[str] = None
 
 
 @dataclass
@@ -133,7 +144,8 @@ class ManagerService:
         # After recovery, requests that were waiting when the manager went
         # down keep their durable order; hand out any slots that are free
         # right now.  Surviving processes keep the grants they already
-        # hold (quota_state='granted' is untouched by recovery).
+        # hold (quota_state='granted' is untouched by recovery), and job
+        # attempts they took remain theirs (status='taken').
         try:
             self._grant_and_notify()
         except Exception as exc:
@@ -142,6 +154,7 @@ class ManagerService:
         threading.Thread(target=self._front_accept_loop, name="front-accept", daemon=True).start()
         threading.Thread(target=self._liveness_loop, name="liveness", daemon=True).start()
         threading.Thread(target=self._quota_sweep_loop, name="quota-sweep", daemon=True).start()
+        threading.Thread(target=self._job_sweep_loop, name="job-sweep", daemon=True).start()
         self._ready.set()
 
     def stop(self, *_: object) -> None:
@@ -252,6 +265,10 @@ class ManagerService:
                 return self._rpc_before_exec(instance_id, msg)
             if op == "quota_wait":
                 return self._rpc_quota_poll(instance_id, msg)
+            if op == "job_take":
+                return self._rpc_job_poll(instance_id, msg)
+            if op == "job_result":
+                return self._rpc_job_result(instance_id, msg)
             if op == "conn_closed":
                 return self._rpc_conn_closed(instance_id, msg)
             if op == "ping":
@@ -480,14 +497,29 @@ class ManagerService:
 
     @staticmethod
     def _usage_in_tx(c) -> tuple[int, dict[str, int]]:
+        """Count granted slots from ordinary requests AND background jobs.
+
+        Both kinds execute in real worker processes and draw from the same
+        two-level pool, so they must be counted together.
+        """
         total = c.execute(
             "SELECT COUNT(*) n FROM requests WHERE quota_state='granted'"
         ).fetchone()["n"]
-        rows = c.execute(
+        total += c.execute(
+            "SELECT COUNT(*) n FROM jobs WHERE status='taken'"
+        ).fetchone()["n"]
+        per_group: dict[str, int] = {}
+        for row in c.execute(
             "SELECT group_name, COUNT(*) n FROM requests "
             "WHERE quota_state='granted' GROUP BY group_name"
-        ).fetchall()
-        return total, {r["group_name"]: r["n"] for r in rows}
+        ).fetchall():
+            per_group[row["group_name"]] = row["n"]
+        for row in c.execute(
+            "SELECT group_name, COUNT(*) n FROM jobs "
+            "WHERE status='taken' GROUP BY group_name"
+        ).fetchall():
+            per_group[row["group_name"]] = per_group.get(row["group_name"], 0) + row["n"]
+        return total, per_group
 
     def _grant_in_tx(self, c) -> list[tuple[str, str]]:
         """Grant as many waiting requests as the two levels allow.
@@ -496,11 +528,19 @@ class ManagerService:
         were granted by *this* call, so the manager can wake their owning
         worker processes.  Must only be called inside a write transaction.
 
-        Selection order is durable registration order; a request is
-        skipped when its own group is full (another group may still make
-        progress) and no grant is possible once the global limit is used
-        up.  A lowered limit therefore simply stops new grants until the
-        usage drops below it; already-granted requests keep their slots.
+        Ordinary requests and background jobs compete for the same pool
+        and are selected in one merged order of their durable arrival into
+        the waiting queue (``requests.registered_at`` / ``jobs.enqueued_at``),
+        with the id as a stable tie-break.  A request or job is skipped when
+        its own group is full (another group may still make progress) and
+        no grant is possible once the global limit is used up.  A lowered
+        limit therefore simply stops new grants until the usage drops below
+        it; already-granted work keeps its slot.
+
+        A background job is only taken when the currently accepting
+        instance is live and not a trial; otherwise *other* eligible work
+        still proceeds.  Jobs are excluded entirely while the quota is
+        disabled (they are then taken by ``_take_jobs_in_tx``).
         """
         cfg = self._cfg_in_tx(c)
         if not cfg.get("enabled"):
@@ -508,27 +548,64 @@ class ManagerService:
         groups = cfg.get("groups") or {}
         global_limit = int(cfg.get("global_limit", 0))
         total, per_group = self._usage_in_tx(c)
-        waiting = c.execute(
-            "SELECT id, instance_id, group_name FROM requests "
-            "WHERE quota_state='waiting' ORDER BY registered_at, id"
-        ).fetchall()
-        granted: list[tuple[str, str]] = []
-        for row in waiting:
-            group = row["group_name"]
-            if group not in groups:
-                continue  # an unconfigured group can never be granted
+
+        def _free(group: str) -> bool:
             if total >= global_limit:
-                break  # global pool exhausted: nothing more is eligible
-            if per_group.get(group, 0) >= groups[group]["limit"]:
-                continue  # this group is full, but later groups may not be
-            c.execute(
-                "UPDATE requests SET quota_state='granted', quota_granted_at=? "
-                "WHERE id=? AND quota_state='waiting'",
-                (now(), row["id"]),
-            )
+                return False
+            if group not in groups:
+                return False
+            return per_group.get(group, 0) < groups[group]["limit"]
+
+        def _occupy(group: str) -> None:
+            nonlocal total
             total += 1
             per_group[group] = per_group.get(group, 0) + 1
-            granted.append((row["instance_id"], row["id"]))
+
+        # Merged durable order across both kinds of work.
+        items = c.execute(
+            """
+            SELECT 'request' AS kind, id, registered_at AS at, group_name
+              FROM requests WHERE quota_state='waiting'
+            UNION ALL
+            SELECT 'job' AS kind, id, enqueued_at AS at, group_name
+              FROM jobs WHERE status='waiting'
+            ORDER BY at, id
+            """
+        ).fetchall()
+        granted: list[tuple[str, str]] = []
+        for item in items:
+            group = item["group_name"]
+            if group not in groups:
+                # A group lost from the config can never be granted.  A job
+                # accepted while the quota was disabled may name such a
+                # group; it stays durably waiting (never silently dropped)
+                # and becomes eligible again if the group is configured.
+                continue
+            if not _free(group):
+                continue  # this group is full, but later groups may not be
+            if item["kind"] == "request":
+                row = c.execute(
+                    "SELECT * FROM requests WHERE id=?", (item["id"],)
+                ).fetchone()
+                if row is None or row["quota_state"] != "waiting":
+                    continue
+                c.execute(
+                    "UPDATE requests SET quota_state='granted', quota_granted_at=? "
+                    "WHERE id=? AND quota_state='waiting'",
+                    (now(), item["id"]),
+                )
+                _occupy(group)
+                granted.append((row["instance_id"], item["id"]))
+            else:
+                row = c.execute("SELECT * FROM jobs WHERE id=?", (item["id"],)).fetchone()
+                if row is None or row["status"] != "waiting":
+                    continue
+                # Taking a job *is* its execution grant, handed to the
+                # instance accepting connections at this moment.
+                taken = self._job_take_in_tx(c, [row])
+                if taken:
+                    _occupy(group)
+                    granted.extend(taken)
         return granted
 
     @staticmethod
@@ -546,10 +623,311 @@ class ManagerService:
             (now(), reason, instance_id),
         )
 
+    # ------------------------------------------------------------------
+    # background jobs: durable acceptance, takeover, retry, result
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _meta_in_tx(c, key: str):
+        row = c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row is not None else None
+
+    @staticmethod
+    def _active_instance_id_in_tx(c) -> Optional[str]:
+        return ManagerService._meta_in_tx(c, "active_instance_id")
+
+    @staticmethod
+    def _active_version_in_tx(c) -> Optional[str]:
+        return ManagerService._meta_in_tx(c, "active_version")
+
+    def _can_accept_jobs(self, instance_id: Optional[str]) -> bool:
+        """Only the live instance accepting new connections takes jobs.
+
+        Trial processes never run background jobs, and a draining process
+        only finishes attempts it already took.
+        """
+        if not instance_id:
+            return False
+        handle = self._handles.get(instance_id)
+        if handle is None or not handle.alive:
+            return False
+        row = self.db.get_instance(instance_id)
+        return row is not None and row["state"] in ("running", "draining")
+
+    def _job_take_in_tx(self, c, jobs: list) -> list[tuple[str, str]]:
+        """Take the given waiting jobs for the current accepting instance.
+
+        Shared by the quota scheduler and the no-quota path.  Returns
+        ``[(instance_id, "job:<id>"), ...]``.  A job is skipped when there
+        is no accepting instance right now or when its next attempt would
+        exceed the cap; other jobs in the list may still proceed.
+        """
+        active_id = self._active_instance_id_in_tx(c)
+        if not self._can_accept_jobs(active_id):
+            return []
+        active_version = self._active_version_in_tx(c)
+        taken: list[tuple[str, str]] = []
+        for row in jobs:
+            attempt_no = row["attempt_no"] + 1
+            if attempt_no > MAX_JOB_ATTEMPTS:
+                c.execute(
+                    "UPDATE jobs SET status='terminated', terminated_at=?, "
+                    "terminated_reason='retry limit reached' WHERE id=?",
+                    (now(), row["id"]),
+                )
+                continue
+            c.execute(
+                "UPDATE jobs SET status='taken', attempt_no=?, instance_id=?, "
+                "version=?, taken_at=? WHERE id=? AND status='waiting'",
+                (attempt_no, active_id, active_version, now(), row["id"]),
+            )
+            c.execute(
+                "INSERT INTO job_attempts(job_id,attempt_no,instance_id,version,"
+                "state,taken_at) VALUES(?,?,?,?,?,?)",
+                (row["id"], attempt_no, active_id, active_version, "taken", now()),
+            )
+            taken.append((active_id, f"job:{row['id']}"))
+        return taken
+
+    def _take_jobs_in_tx(self, c, ignore_quota: bool = False) -> list[tuple[str, str]]:
+        """Take waiting jobs on behalf of the current accepting instance.
+
+        Used when the explicit quota is disabled (nothing gates execution).
+        With the quota enabled, jobs are taken by ``_grant_in_tx`` instead,
+        merged with ordinary requests.  Jobs are taken in durable enqueue
+        order and only while an accepting instance exists.
+        """
+        cfg = self._cfg_in_tx(c)
+        if cfg.get("enabled") and not ignore_quota:
+            return []
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE status='waiting' ORDER BY enqueued_at, id"
+        ).fetchall()
+        taken = self._job_take_in_tx(c, rows)
+        # A job found here with no remaining allowed attempt can only be one
+        # that waited past its cap (e.g. attempt_no already at the limit);
+        # _job_take_in_tx then terminates it instead of executing it again.
+        return taken
+
+    def _retry_jobs_in_tx(self, c, instance_id: str, reason: str) -> None:
+        """Resolve job attempts owned by a confirmed-dead process.
+
+        A first attempt whose result is not durable goes back to the *tail*
+        of the waiting queue (one more attempt is allowed, on whichever
+        instance accepts at the next takeover).  A second failed attempt
+        terminates the job with a durable reason.  A durable success is
+        never touched: an expired attempt cannot overwrite a result.
+        """
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE status='taken' AND instance_id=?",
+            (instance_id,),
+        ).fetchall()
+        for row in rows:
+            c.execute(
+                "UPDATE job_attempts SET state='dead', finished_at=?, reason=? "
+                "WHERE job_id=? AND attempt_no=?",
+                (now(), reason, row["id"], row["attempt_no"]),
+            )
+            if row["attempt_no"] < MAX_JOB_ATTEMPTS:
+                # Keep attempt_no == 1 so the retry is attempt 2; the next
+                # takeover decides the instance.  Reset the take fields.
+                c.execute(
+                    "UPDATE jobs SET status='waiting', enqueued_at=?, "
+                    "instance_id=NULL, version=NULL, taken_at=NULL WHERE id=?",
+                    (now(), row["id"]),
+                )
+            else:
+                c.execute(
+                    "UPDATE jobs SET status='terminated', terminated_at=?, "
+                    "terminated_reason=? WHERE id=?",
+                    (now(), f"{reason} (retry exhausted)", row["id"]),
+                )
+
+    def _admit_jobs(self) -> list[tuple[str, str]]:
+        """Run one scheduling pass for waiting background jobs.
+
+        With the quota enabled this is the same merged grant transaction as
+        ordinary requests; without it, jobs are simply taken by the live
+        accepting instance.
+        """
+        grants: list[tuple[str, str]] = []
+
+        def _write(c):
+            grants.extend(self._take_jobs_in_tx(c))
+            if not grants:
+                # Quota-enabled deployments are scheduled by the merged
+                # grant rule instead (ordinary requests may be ahead).
+                grants.extend(self._grant_in_tx(c))
+
+        self.db.tx(_write)
+        self._notify_quota(granted=grants)
+        return grants
+
+    def _job_sweep_loop(self) -> None:
+        """Periodic safety net for jobs that became eligible because of a
+        change in the accepting instance (activate/switch/rollback/death)
+        or whose wake hint was lost."""
+        while not self._stop.is_set():
+            time.sleep(0.2)
+            if self._stop.is_set():
+                return
+            try:
+                if self.db.one(
+                    "SELECT 1 FROM jobs WHERE status='waiting' LIMIT 1"
+                ) is not None:
+                    self._admit_jobs()
+            except Exception as exc:
+                self._log(f"job sweep error (continuing): {exc!r}")
+
+    def submit_job(self, job_id: str, content: str, group: Optional[str]) -> dict:
+        """Durably accept a job, then return the acceptance receipt.
+
+        The row is committed before this method returns; a caller that
+        never sees the receipt may safely resubmit.  Re-submission with the
+        same content and group returns the existing job; any parameter
+        difference is a conflict.  Concurrent submissions of the same id
+        race on the primary key, so exactly one row is ever created.
+        """
+        job_id = str(job_id)
+        if not job_id:
+            raise HTTPException(400, "job id must be non-empty")
+        group_name = group if isinstance(group, str) and group else "default"
+        outcome: dict = {}
+
+        with self._op_lock:
+            def _write(c):
+                # The idempotency check and the insert happen in ONE
+                # BEGIN IMMEDIATE transaction, so concurrent submissions of
+                # the same id serialize and exactly one row is created.
+                existing = c.execute(
+                    "SELECT * FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if existing is not None:
+                    if (existing["content"] == content
+                            and existing["group_name"] == group_name):
+                        outcome["row"] = existing
+                        outcome["created"] = False
+                        return
+                    raise HTTPException(
+                        409,
+                        f"job id {job_id!r} already exists with different "
+                        "content or group",
+                    )
+                cfg = self._cfg_in_tx(c)
+                enabled = bool(cfg.get("enabled"))
+                if enabled and group_name not in (cfg.get("groups") or {}):
+                    # With the quota enabled, an unconfigured group may not
+                    # create a new job; the idempotent resubmission of an
+                    # existing job is handled above and still succeeds.
+                    raise HTTPException(400, f"unknown group {group_name!r}")
+                c.execute(
+                    "INSERT INTO jobs(id,content,group_name,status,attempt_no,"
+                    "created_at,enqueued_at) VALUES(?,?,?,?,?,?,?)",
+                    (job_id, content, group_name, "waiting", 0, now(), now()),
+                )
+                outcome["row"] = c.execute(
+                    "SELECT * FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                outcome["created"] = True
+
+            self.db.tx(_write)
+            if outcome["created"]:
+                # The receipt is only returned after the commit above.  Try
+                # to hand the job to the accepting instance right away; if
+                # there is none it simply waits durably.
+                try:
+                    self._admit_jobs()
+                except Exception as exc:
+                    self._log(f"job admission after submit failed: {exc!r}")
+            self._log(
+                f"job {job_id} {'accepted' if outcome['created'] else 'resubmitted'} "
+                f"group={group_name}"
+            )
+        return self.job_view(outcome["row"], created=outcome["created"])
+
+    def job_view(self, row, created: Optional[bool] = None) -> dict:
+        d = self.db.job_view(row)
+        if created is not None:
+            d["created"] = created
+        return d
+
+    def get_job(self, job_id: str) -> dict:
+        row = self.db.get_job(job_id)
+        if row is None:
+            raise HTTPException(404, f"unknown job {job_id!r}")
+        return self.job_view(row)
+
+    def list_jobs(self) -> list[dict]:
+        return [
+            self.db.job_view(r)
+            for r in self.db.query("SELECT * FROM jobs ORDER BY created_at, id")
+        ]
+
+    def _rpc_job_poll(self, instance_id: str, msg: dict) -> dict:
+        """Return attempts this live instance has taken but not reported.
+
+        The worker polls this instead of trusting a one-shot control hint,
+        so a lost hint (or a manager restart) only costs latency.  It also
+        lets an instance resume with an attempt it took before the
+        management service went away.
+        """
+        rows = self.db.query(
+            "SELECT id, attempt_no, content, version FROM jobs "
+            "WHERE status='taken' AND instance_id=? ORDER BY taken_at, id",
+            (instance_id,),
+        )
+        return {"ok": True, "jobs": [dict(r) for r in rows]}
+
+    def _rpc_job_result(self, instance_id: str, msg: dict) -> dict:
+        """Record an attempt's result; the first durable result wins.
+
+        A late or duplicate report from an expired/requeued attempt is
+        acknowledged but never applied, so a result that is already
+        durable cannot be rewritten by a slow attempt, a lost reply, or a
+        repeated submission.
+        """
+        job_id = str(msg["job_id"])
+        attempt_no = int(msg["attempt_no"])
+        result = str(msg["result"])
+        applied = {"value": False, "status": None}
+        grants: list[tuple[str, str]] = []
+
+        def _write(c):
+            row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                applied["status"] = "missing"
+                return
+            applied["status"] = row["status"]
+            if (row["status"] != "taken"
+                    or row["instance_id"] != instance_id
+                    or row["attempt_no"] != attempt_no):
+                # Stale attempt: result already durable, job requeued, or
+                # the job terminated.  Never overwrite.
+                return
+            c.execute(
+                "UPDATE jobs SET status='succeeded', result=?, result_version=?, "
+                "completed_at=? WHERE id=?",
+                (result, row["version"], now(), job_id),
+            )
+            c.execute(
+                "UPDATE job_attempts SET state='succeeded', finished_at=?, "
+                "result=? WHERE job_id=? AND attempt_no=?",
+                (now(), result, job_id, attempt_no),
+            )
+            applied["value"] = True
+            # The slot is returned in the same transaction that makes the
+            # result durable.
+            grants.extend(self._grant_in_tx(c))
+
+        self.db.tx(_write)
+        self._notify_quota(granted=grants)
+        return {"ok": True, "applied": applied["value"],
+                "status": applied["status"]}
+
     def _grant_and_notify(self) -> list[tuple[str, str]]:
         grants: list[tuple[str, str]] = []
 
         def _write(c):
+            grants.extend(self._take_jobs_in_tx(c))
             grants.extend(self._grant_in_tx(c))
 
         self.db.tx(_write)
@@ -574,6 +952,10 @@ class ManagerService:
                     "SELECT 1 FROM requests WHERE quota_state='waiting' LIMIT 1"
                 ) is not None:
                     self._grant_and_notify()
+                if self.db.one(
+                    "SELECT 1 FROM jobs WHERE status='waiting' LIMIT 1"
+                ) is not None:
+                    self._admit_jobs()
             except Exception as exc:
                 self._log(f"quota sweep error (continuing): {exc!r}")
 
@@ -599,6 +981,18 @@ class ManagerService:
             if handle is None:
                 continue
             for op, request_ids in ops.items():
+                if op == "quota_granted" and any(
+                    rid.startswith("job:") for rid in request_ids
+                ):
+                    # A job takeover is a hint too; the worker's own poll
+                    # loop is authoritative, so a lost hint is harmless.
+                    self._send_control(handle, {"op": "job_taken",
+                                                "job_ids": [rid[4:] for rid in request_ids
+                                                            if rid.startswith("job:")]})
+                    request_ids = [rid for rid in request_ids
+                                   if not rid.startswith("job:")]
+                    if not request_ids:
+                        continue
                 self._send_control(handle, {"op": op, "request_ids": request_ids})
 
     # -- quota administration -------------------------------------------
@@ -638,6 +1032,13 @@ class ManagerService:
                     pending = c.execute(
                         "SELECT COUNT(*) n FROM requests WHERE group_name=? "
                         "AND quota_state IN ('waiting','granted')",
+                        (g,),
+                    ).fetchone()["n"]
+                    # Background jobs draw from the same groups: a group
+                    # still holding waiting/taken jobs may not be removed.
+                    pending += c.execute(
+                        "SELECT COUNT(*) n FROM jobs WHERE group_name=? "
+                        "AND status IN ('waiting','taken')",
                         (g,),
                     ).fetchone()["n"]
                     if pending:
@@ -730,6 +1131,9 @@ class ManagerService:
                                  "global_limit": cfg.get("global_limit", 0),
                                  "groups": cfg.get("groups", {})}),),
                 )
+                # Waiting background jobs are released as well: without a
+                # quota they are simply handed to the accepting instance.
+                grants.extend(self._take_jobs_in_tx(c, ignore_quota=True))
 
             self.db.tx(_write)
             self._notify_quota(granted=grants)
@@ -1072,7 +1476,17 @@ class ManagerService:
                 "worker process died" if (crashed and not intentional)
                 else "worker process exited",
             )
+            # Jobs this process had taken follow their own rule: attempt 1
+            # goes to the tail for one retry, attempt 2 terminates.  Slots
+            # are then handed to the merged scheduler.
+            self._retry_jobs_in_tx(
+                c, handle.instance_id,
+                "worker process died" if (crashed and not intentional)
+                else "worker process exited",
+            )
             grants.extend(self._grant_in_tx(c))
+            if not grants:
+                grants.extend(self._take_jobs_in_tx(c))
 
         grants: list[tuple[str, str]] = []
         self.db.tx(_write)
@@ -1117,7 +1531,12 @@ class ManagerService:
             self._terminate_requests_in_tx(
                 c, handle.instance_id, "worker process terminated"
             )
+            self._retry_jobs_in_tx(
+                c, handle.instance_id, "worker process terminated"
+            )
             grants.extend(self._grant_in_tx(c))
+            if not grants:
+                grants.extend(self._take_jobs_in_tx(c))
 
         self.db.tx(_reclaim)
         self._notify_quota(granted=grants)
@@ -1199,7 +1618,13 @@ class ManagerService:
                 "AND quota_state IN ('waiting','granted')",
                 (now(), reason, row["id"]),
             )
+            self._retry_jobs_in_tx(c, row["id"], reason)
             grants.extend(self._grant_in_tx(c))
+            if not grants:
+                # Quota-disabled deployments: jobs may be taken directly.
+                # (With the quota enabled _grant_in_tx already scheduled
+                # them, merged with ordinary requests.)
+                grants.extend(self._take_jobs_in_tx(c))
 
         grants: list[tuple[str, str]] = []
         self.db.tx(_write)
@@ -1222,6 +1647,12 @@ class ManagerService:
             self.db.set_meta("active_instance_id", handle.instance_id)
             self.db.set_meta("active_version", version)
             self._log(f"activated {version} as {handle.instance_id}")
+            # Jobs accepted while there was no accepting instance can be
+            # taken by this new one right away.
+            try:
+                self._admit_jobs()
+            except Exception as exc:
+                self._log(f"job admission after activate failed: {exc!r}")
             return self._instance_view(handle.instance_id)
 
     def publish(self, version: str, required: Optional[int]) -> dict:
@@ -1311,6 +1742,12 @@ class ManagerService:
                 # listener is no longer part of the gate, close it.
                 self._send_control(new_handle, {"op": "promote"})
             self._log(f"switch {old_row['version'] if old_row else None} -> {pub['version']}")
+            # Waiting jobs are taken by the *newly accepting* instance from
+            # this moment on; attempts already taken stay with their owner.
+            try:
+                self._admit_jobs()
+            except Exception as exc:
+                self._log(f"job admission after switch failed: {exc!r}")
             return self._publish_view(publish_id)
 
     def cancel(self, publish_id: str) -> dict:
@@ -1394,6 +1831,10 @@ class ManagerService:
                 if old_handle is not None:
                     self._send_control(old_handle, {"op": "drain"})
             self._log(f"rollback {current_version} -> {version}")
+            try:
+                self._admit_jobs()
+            except Exception as exc:
+                self._log(f"job admission after rollback failed: {exc!r}")
             return self._instance_view(handle.instance_id)
 
     def pause_request(self, request_id: str, note: Optional[str]) -> dict:
@@ -1614,6 +2055,23 @@ def create_app(service: ManagerService) -> FastAPI:
     @app.get("/publishes")
     def publishes():
         return [dict(r) for r in service.db.query("SELECT * FROM publishes ORDER BY created_at")]
+
+    # ---- persistent background jobs (own ID space) -------------------
+    @app.post("/jobs")
+    def submit_job(body: JobBody, response: Response):
+        """Accept a job.  The 200/201 receipt is only produced after the
+        submission row is durable (committed to SQLite)."""
+        result = service.submit_job(body.id, body.content, body.group)
+        response.status_code = 201 if result.get("created") else 200
+        return result
+
+    @app.get("/jobs")
+    def list_jobs():
+        return service.list_jobs()
+
+    @app.get("/jobs/{job_id}")
+    def get_job(job_id: str):
+        return service.get_job(job_id)
 
     @app.get("/switches")
     def switches():

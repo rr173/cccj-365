@@ -196,6 +196,13 @@ class Worker:
 
         self.probe_sock: Optional[socket.socket] = None
         self.control_sock: Optional[socket.socket] = None
+        # Background-job execution state.  Jobs are not tied to a client
+        # TCP connection: this process computes and reports the result, and
+        # the manager persists it.  ``_job_active`` prevents one process
+        # from running the same attempt twice.
+        self._job_lock = threading.Lock()
+        self._job_active: set[tuple[str, int]] = set()
+        self._job_done: set[tuple[str, int]] = set()
 
         hello = {
             "instance_id": self.instance_id,
@@ -224,6 +231,11 @@ class Worker:
         threading.Thread(target=self._accept_control, name="ctrl-accept", daemon=True).start()
         if self.probe_sock is not None:
             threading.Thread(target=self._accept_probe, name="probe-accept", daemon=True).start()
+        # Only a real accepting worker executes background jobs.  The
+        # poll re-reads durable state, so a lost control hint or a manager
+        # restart costs latency, never a lost or duplicated attempt.
+        if self.role == "active":
+            self._ensure_job_loop()
         self.log(f"worker ready version={self.version} role={self.role}")
         try:
             while not self.stopping.is_set():
@@ -371,6 +383,9 @@ class Worker:
             # Pure hints: the waiting loop polls durable state anyway, so
             # losing one of these only adds latency.  Logged for clarity.
             self.log(f"{op} hint for {msg.get('request_ids')}")
+        elif op == "job_taken":
+            # Pure hint as well: the job loop polls for taken attempts.
+            self.log(f"job_taken hint for {msg.get('job_ids')}")
         elif op == "shutdown":
             self.log("shutdown command received")
             self.stopping.set()
@@ -399,6 +414,8 @@ class Worker:
             except OSError:
                 pass
             self.probe_sock = None
+        self.role = "active"
+        self._ensure_job_loop()
 
     def _begin_drain(self) -> None:
         if self.draining.is_set():
@@ -430,6 +447,81 @@ class Worker:
                 return
             conn_id = f"probe-{uuid.uuid4().hex[:12]}"
             self._spawn_conn(fd_sock.detach(), conn_id, f"{addr[0]}:{addr[1]}", probe=True)
+
+    # -- background jobs ---------------------------------------------------
+    def _ensure_job_loop(self) -> None:
+        with self._job_lock:
+            if getattr(self, "_job_loop_started", False):
+                return
+            self._job_loop_started = True
+        threading.Thread(target=self._job_loop, name="job-loop", daemon=True).start()
+
+    def _job_loop(self) -> None:
+        """Poll for attempts taken by this process and execute each once."""
+        while not self.stopping.is_set():
+            try:
+                reply = self.rpc.call({"op": "job_take"})
+            except RPCError as exc:
+                if self.stopping.is_set():
+                    return
+                self.log(f"job_take retry: {exc}")
+                time.sleep(0.1)
+                continue
+            for job in reply.get("jobs") or []:
+                key = (str(job["id"]), int(job["attempt_no"]))
+                with self._job_lock:
+                    if key in self._job_active or key in self._job_done:
+                        continue
+                    self._job_active.add(key)
+                threading.Thread(
+                    target=self._run_job,
+                    args=(job, key),
+                    name=f"job-{job['id'][:12]}-{key[1]}",
+                    daemon=True,
+                ).start()
+            time.sleep(0.05)
+
+    def _run_job(self, job: dict, key: tuple[str, int]) -> None:
+        """Perform real business work for one attempt and report it.
+
+        The result is computed once; reporting is retried until the
+        manager durably applies it.  If the manager already has a result
+        (e.g. this report was lost and the job requeued later), the stale
+        report is simply not applied -- it can never overwrite a result.
+        """
+        job_id, attempt_no = key
+        content = str(job["content"])
+        try:
+            delay = self.preset.base_delay
+            if content.startswith(self.preset.slow_prefix):
+                delay = self.preset.slow_delay
+            time.sleep(delay)
+            result = f"{self.version}:{content.upper()}"
+            self.log(f"job {job_id} attempt {attempt_no} computed")
+            while not self.stopping.is_set():
+                try:
+                    reply = self.rpc.call({
+                        "op": "job_result",
+                        "job_id": job_id,
+                        "attempt_no": attempt_no,
+                        "result": result,
+                    })
+                except RPCError as exc:
+                    self.log(f"job_result retry for {job_id}: {exc}")
+                    time.sleep(0.1)
+                    continue
+                self.log(
+                    f"job {job_id} attempt {attempt_no} report applied="
+                    f"{reply.get('applied')} status={reply.get('status')}"
+                )
+                break
+        except Exception as exc:  # never let one job kill the loop
+            self.log(f"job {job_id} attempt {attempt_no} failed locally: {exc!r}")
+        finally:
+            with self._job_lock:
+                self._job_active.discard(key)
+                self._job_done.add(key)
+            self._maybe_exit_after_drain()
 
     # -- connection handling ----------------------------------------------
     def _spawn_conn(self, fd: int, conn_id: str, peer: str, probe: bool) -> None:
@@ -633,21 +725,28 @@ class Worker:
         sock.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode())
 
     def _maybe_exit_after_drain(self) -> None:
-        # Auto-exit is driven by the real connection count reaching zero,
-        # never by a fixed sleep.
+        # Auto-exit is driven by the real work count reaching zero (open
+        # connections plus attempts this process has taken and not yet
+        # finished), never by a fixed sleep.
         if not self.draining.is_set() or self.stopping.is_set():
             return
         with self._conn_lock:
             remaining = set(self._active_conns)
-        if not remaining:
-            self.log("all connections finished; exiting after drain")
-            self.stopping.set()
-            try:
-                self.control_sock.close()
-            except OSError:
-                pass
-            os._exit(0)
-        self.log(f"drain progress: {len(remaining)} connection(s) open")
+        with self._job_lock:
+            jobs = set(self._job_active)
+        if remaining or jobs:
+            self.log(
+                f"drain progress: {len(remaining)} connection(s), "
+                f"{len(jobs)} job attempt(s) still held"
+            )
+            return
+        self.log("all connections and job attempts finished; exiting after drain")
+        self.stopping.set()
+        try:
+            self.control_sock.close()
+        except OSError:
+            pass
+        os._exit(0)
 
 
 def main() -> int:

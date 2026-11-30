@@ -93,6 +93,40 @@ CREATE TABLE IF NOT EXISTS paused_requests(
     held_at    REAL NOT NULL,
     released_at REAL
 );
+-- Persistent background jobs live in their own ID space.  An accepted job
+-- is durable immediately (status 'waiting'); once it gains execution
+-- eligibility a concrete worker *attempt* takes it.  A job gets at most two
+-- attempts: if the process of attempt 1 dies before the result is durable it
+-- is requeued at the tail; if attempt 2 dies the job is terminated.
+CREATE TABLE IF NOT EXISTS jobs(
+    id                TEXT PRIMARY KEY,
+    content           TEXT NOT NULL,
+    group_name        TEXT NOT NULL DEFAULT 'default',
+    status            TEXT NOT NULL,          -- waiting|taken|succeeded|terminated
+    attempt_no        INTEGER NOT NULL DEFAULT 0,
+    instance_id       TEXT,
+    version           TEXT,
+    result            TEXT,
+    result_version    TEXT,
+    terminated_reason TEXT,
+    created_at        REAL NOT NULL,
+    enqueued_at       REAL NOT NULL,          -- tail of the waiting queue
+    taken_at          REAL,
+    completed_at      REAL,
+    terminated_at     REAL
+);
+CREATE TABLE IF NOT EXISTS job_attempts(
+    job_id      TEXT NOT NULL,
+    attempt_no  INTEGER NOT NULL,
+    instance_id TEXT NOT NULL,
+    version     TEXT NOT NULL,
+    state       TEXT NOT NULL,                -- taken|succeeded|dead
+    taken_at    REAL NOT NULL,
+    finished_at REAL,
+    result      TEXT,
+    reason      TEXT,
+    PRIMARY KEY(job_id, attempt_no)
+);
 """
 
 # Indexes must be created only after the additive migrations ran, because an
@@ -279,6 +313,21 @@ class DB:
             (instance_id,),
         )
 
+    # -- background jobs --------------------------------------------------
+    def get_job(self, job_id: str) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+
+    def job_attempts(self, job_id: str) -> list[sqlite3.Row]:
+        return self.query(
+            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY attempt_no", (job_id,)
+        )
+
+    def job_view(self, row: sqlite3.Row, with_attempts: bool = True) -> dict:
+        d = dict(row)
+        if with_attempts:
+            d["attempts"] = [dict(r) for r in self.job_attempts(row["id"])]
+        return d
+
     # -- quota configuration (stored as meta JSON) -----------------------
     def get_quota_config(self) -> dict:
         return self.get_meta(
@@ -305,16 +354,27 @@ class DB:
             "SELECT * FROM requests WHERE quota_state='waiting' "
             "ORDER BY registered_at, id"
         )
+        job_executing = self.query(
+            "SELECT * FROM jobs WHERE status='taken' ORDER BY taken_at, id"
+        )
+        job_waiting = self.query(
+            "SELECT * FROM jobs WHERE status='waiting' ORDER BY enqueued_at, id"
+        )
+        total_in_use = len(executing) + len(job_executing)
         return {
             "enabled": bool(cfg.get("enabled")),
             "global": {
                 "limit": total_limit,
-                "in_use": len(executing),
-                "available": max(0, total_limit - len(executing)),
+                "in_use": total_in_use,
+                "available": max(0, total_limit - total_in_use),
             },
             "groups": per_group,
             "waiting": [self.request_view(r) for r in waiting],
             "executing": [self.request_view(r) for r in executing],
+            # Background jobs occupy the same two-level pool; they are
+            # exposed separately (own ID space) but counted in the totals.
+            "jobs_waiting": [dict(r) for r in job_waiting],
+            "jobs_executing": [dict(r) for r in job_executing],
         }
 
     def group_usage(self, group: str, limit: int) -> dict:
@@ -326,11 +386,19 @@ class DB:
             "SELECT COUNT(*) n FROM requests WHERE quota_state='granted' AND group_name=?",
             (group,),
         )["n"]
+        jobs_waiting = self.one(
+            "SELECT COUNT(*) n FROM jobs WHERE status='waiting' AND group_name=?",
+            (group,),
+        )["n"]
+        jobs_taken = self.one(
+            "SELECT COUNT(*) n FROM jobs WHERE status='taken' AND group_name=?",
+            (group,),
+        )["n"]
         return {
             "group": group,
             "limit": limit,
-            "waiting": waiting,
-            "executing": executing,
+            "waiting": waiting + jobs_waiting,
+            "executing": executing + jobs_taken,
             "cancelled": self.one(
                 "SELECT COUNT(*) n FROM requests "
                 "WHERE cancelled_at IS NOT NULL AND group_name=?",
@@ -340,10 +408,18 @@ class DB:
                 "SELECT COUNT(*) n FROM requests "
                 "WHERE terminated_at IS NOT NULL AND group_name=?",
                 (group,),
+            )["n"]
+            + self.one(
+                "SELECT COUNT(*) n FROM jobs WHERE status='terminated' AND group_name=?",
+                (group,),
             )["n"],
             "completed": self.one(
                 "SELECT COUNT(*) n FROM requests "
                 "WHERE completed_at IS NOT NULL AND group_name=?",
+                (group,),
+            )["n"]
+            + self.one(
+                "SELECT COUNT(*) n FROM jobs WHERE status='succeeded' AND group_name=?",
                 (group,),
             )["n"],
         }

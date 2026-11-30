@@ -94,6 +94,51 @@ accept 的瞬间决定，之后永不改变：
   * 管理服务重启：**不归还任何额度**；存活进程已取得的额度仍有效，已登记的等待请求
     保留原顺序，每条请求仍由原进程执行至多一次。
 
+## 持久后台作业
+
+长请求的调用方可以先拿到**受理回执**、稍后再取结果。后台作业与普通 TCP 请求
+共用同一份执行额度，但拥有**独立的 ID 空间**（`/requests` 的查询、取消与 ACK
+永远看不到作业，反之亦然）。
+
+* **提交**：`POST /jobs {"id", "content", "group"?}`。`group` 省略等同 `default`；
+  启用额度时未知组返回 400 且不落库。作业内容使用预置版本的字符串转换
+  （`<version>:<CONTENT 大写>`），**由真实工作进程执行**，不是管理进程内的计算。
+* **回执在落库之后**：处理函数在同一个 `BEGIN IMMEDIATE` 事务里插入 `jobs` 行并
+  提交，之后才返回 201；读得到回执就一定读得到落库记录。
+* **幂等重送**：同一 `id` + 相同 `content` + 相同 `group`（省略组 = `default`）
+  返回**已存在的作业**（HTTP 200，`created:false`），不会重复执行；
+  参数不同返回 409，且不修改已存作业。并发重送在事务里串行化，**只创建一份**。
+* **接手机制**：作业可以在没有可接纳工作进程时受理并等待。取得执行资格时，
+  由**当时正在接纳新连接的实例**接手本次尝试（记录 `attempts[]` 的
+  `instance_id`/`version`）。试运行（trial）实例永不接后台作业。
+  换版/回退后，已接手的尝试仍由原实例收尾，**排空同时等待它的尝试与原
+  TCP 连接**结束；未接手的作业由新的接纳实例处理。
+* **尝试次数**：首次尝试所属进程在结果落库前被**确认死亡**时，作业回到等待队尾，
+  **最多再尝试一次**；重试按新的接手时点选择当时的接纳实例。二次尝试同样失败时，
+  作业 `status=terminated` 并给出 `terminated_reason`。
+* **至多一次**：每个 `(job, attempt_no)` 最多执行一次；已落库的成功结果不会被
+  迟到的回复、随后的进程死亡或重复提交改写。
+* **额度**：启用额度时作业与普通请求共同占用全局/组两级额度，并按**进入等待的
+  持久先后顺序**统一选择（`requests.registered_at` / `jobs.enqueued_at`）；
+  组满或当前没有可接后台作业的实例时，其他合格工作仍可推进。每次尝试的额度在
+  **结果落库**（成功）或**确认执行进程已死亡**（重排/终止）时归还。未启用额度时
+  作业由当前接纳实例直接接手。仍有等待/执行中作业的组不能被移除。
+* **查询**：`GET /jobs`、`GET /jobs/{id}` 返回状态、每次尝试的工作进程与版本、
+  成功结果（`result`、`result_version`）或终止原因（`terminated_reason`）。
+  `GET /quota` 的 `in_use` 同时计入作业，另见 `jobs_waiting` / `jobs_executing`。
+* **进程死亡 vs 管理服务重启**：进程死亡 → 按上面规则重排/终止，**仅归还它占用的
+  额度**；管理服务重启 → **不归还任何额度**，存活实例已接手的尝试与额度保留，
+  它在恢复后继续上报（可能已完成计算的）结果。普通 TCP 请求仍按原规则处理
+  进程死亡（标记 `worker_died`，不重放）。
+
+调用示例：
+
+```bash
+curl -sX POST localhost:$HTTP/jobs -H 'content-type: application/json' \
+     -d '{"id":"job-1","content":"hello","group":"batch"}'   # 201, 落库后回执
+curl -s localhost:$HTTP/jobs/job-1                           # 状态/尝试/结果
+```
+
 ## 管理服务自身重启
 
 工作进程不是管理进程的线程，而是独立 OS 进程，管理端死掉不影响它们手上的连接。重启后：
@@ -116,6 +161,8 @@ accept 的瞬间决定，之后永不改变：
 | `POST /publish/{id}/cancel` | 取消未切换的发布并清理 trial |
 | `POST /rollback` `{version}` | 回退到仍可启动的旧版本 |
 | `GET /status` | 总览：当前版本、实例、未确认请求、崩溃连接、计数 |
+| `POST /jobs` `{id, content, group?}` | 提交持久后台作业；回执仅在落库后返回 |
+| `GET /jobs` / `GET /jobs/{id}` | 作业状态、各次尝试的进程与版本、结果或终止原因 |
 | `GET /instances[/{id}]` | 各版本真实进程与排空进度 |
 | `GET /connections`、`GET /requests`、`GET /publishes`、`GET /switches` | 明细查询 |
 | `POST /requests/{id}/pause` / `.../release` | 测试暂停/放行 |
@@ -166,10 +213,18 @@ PYTHONUSERBASE=./tools/pyuser python3 demo.py
 ```
 
 测试（管理端本身也作为独立子进程启动，并包含真实重启用例；`tests/test_quota.py`
-覆盖换版前/后共享额度、组隔离、下调上限、暂停点、取消竞争、进程死亡与重启）：
+覆盖换版前/后共享额度、组隔离、下调上限、暂停点、取消竞争、进程死亡与重启；
+`tests/test_jobs.py` 覆盖回执丢失后的重送、并发重送、作业与普通请求竞争额度、
+无 TCP 连接的旧工作进程收尾，以及同一作业在管理服务重启与执行进程死亡时的不同结果）：
 
 ```bash
 PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
+```
+
+单个测试文件可独立复跑：
+
+```bash
+PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/test_jobs.py -q
 ```
 
 ## 文件
@@ -184,3 +239,4 @@ PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
 | `demo.py` | 可运行的端到端场景演示 |
 | `tests/test_live_reload.py` | 换版/排空/崩溃/重启/暂停的端到端测试 |
 | `tests/test_quota.py` | 跨版本共享执行额度的端到端测试 |
+| `tests/test_jobs.py` | 持久后台作业的端到端测试（回执/重送竞争/额度竞争/排空/死亡/重启） |

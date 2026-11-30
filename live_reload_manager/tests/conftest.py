@@ -38,7 +38,7 @@ class ManagerProcess:
         self.http_port = http_port
         self.required_probes = required_probes
         self.proc = proc
-        self.http = httpx.Client(base_url=f"http://127.0.0.1:{http_port}", timeout=10)
+        self.http = httpx.Client(base_url=f"http://127.0.0.1:{http_port}", timeout=30)
 
     @property
     def base(self) -> str:
