@@ -367,6 +367,10 @@ class Worker:
             self._begin_drain()
         elif op == "release":
             self._release(msg["request_id"])
+        elif op in ("quota_granted", "quota_cancelled"):
+            # Pure hints: the waiting loop polls durable state anyway, so
+            # losing one of these only adds latency.  Logged for clarity.
+            self.log(f"{op} hint for {msg.get('request_ids')}")
         elif op == "shutdown":
             self.log("shutdown command received")
             self.stopping.set()
@@ -470,6 +474,8 @@ class Worker:
             try:
                 self.rpc.call({"op": "conn_closed", "conn_id": conn_id})
             except RPCError as exc:
+                # Shutdown may refuse this; connection state is cosmetic
+                # bookkeeping, never a reason to fail a request.
                 self.log(f"conn_closed rpc failed for {conn_id}: {exc}")
             with self._conn_lock:
                 self._active_conns.discard(conn_id)
@@ -479,38 +485,132 @@ class Worker:
     def _handle_request(self, sock: socket.socket, conn_id: str, msg: dict, probe: bool) -> None:
         req_id = str(msg["id"])
         content = str(msg["content"])
+        group = msg.get("group")
         # 1) durable registration BEFORE any work starts.  The manager
-        #    replies whether this request is held for test inspection.
+        #    replies whether this request is held for test inspection, and
+        #    (when the shared quota is enabled) which group it belongs to
+        #    and whether it has to wait for an execution grant.
         reply = self.rpc.call({
             "op": "register_request",
             "request_id": req_id,
             "conn_id": conn_id,
             "content": content,
             "probe": probe,
+            "group": group,
         })
-        if reply.get("held"):
-            with self._hold_lock:
-                already = req_id in self._released
-                ev = None if already else threading.Event()
-                if ev is not None:
-                    self._hold_events[req_id] = ev
-            if ev is not None:
-                self.log(f"request {req_id} paused awaiting test release")
-                ev.wait()
-                with self._hold_lock:
-                    self._hold_events.pop(req_id, None)
-        # 2) actual business work inside this independent process.
+        if reply.get("rejected") == "unknown_group":
+            # Explicit, non-durable rejection: the client learns why and
+            # nothing is executed or recorded.
+            self._write_line(sock, {
+                "type": "error",
+                "id": req_id,
+                "error": "unknown_group",
+                "group": reply.get("group"),
+            })
+            return
+        quota = reply.get("quota") or {}
+        quota_active = bool(quota.get("active"))
+        if quota_active:
+            # 2) wait for execution eligibility (global *and* group slot).
+            verdict = self._await_execution(sock, conn_id, req_id)
+            if verdict in ("cancelled", "terminated", "closed"):
+                return
+        elif reply.get("held"):
+            self._hold_for_test(req_id)
+        # 3) actual business work inside this independent process.
         delay = self.preset.base_delay
         if content.startswith(self.preset.slow_prefix):
             delay = self.preset.slow_delay
         time.sleep(delay)
         result = f"{self.version}:{content.upper()}"
-        # 3) record completion, then write the reply on the real socket.
+        # 4) record completion (which returns the execution slot), then
+        #    write the reply on the real socket.
         try:
             self.rpc.call({"op": "request_completed", "request_id": req_id, "probe": probe})
         except RPCError as exc:
             self.log(f"completion rpc failed for {req_id}: {exc}")
-        self._write_line(sock, {"id": req_id, "version": self.version, "result": result})
+        reply_obj = {"id": req_id, "version": self.version, "result": result}
+        if quota_active:
+            # Only quota-enabled deployments add the field, so the reply
+            # shape stays byte-for-byte compatible when the feature is off.
+            reply_obj["group"] = quota.get("group")
+        self._write_line(sock, reply_obj)
+
+    def _hold_for_test(self, req_id: str) -> None:
+        with self._hold_lock:
+            already = req_id in self._released
+            ev = None if already else threading.Event()
+            if ev is not None:
+                self._hold_events[req_id] = ev
+        if ev is not None:
+            self.log(f"request {req_id} paused awaiting test release")
+            ev.wait()
+            with self._hold_lock:
+                self._hold_events.pop(req_id, None)
+
+    def _await_execution(self, sock: socket.socket, conn_id: str, req_id: str) -> str:
+        """Block until the manager durably grants execution, cancels, etc.
+
+        Polling the manager is deliberate: durable state is the single
+        source of truth, so a poll missed during a manager restart merely
+        costs latency.  When a grant is durable *and* a test pause is
+        registered, the worker calls ``quota_before_exec`` once more and
+        holds there -- the request is then provably "granted, not yet
+        started", which is where tests freeze it.
+        """
+        while True:
+            if self.stopping.is_set():
+                return "closed"
+            try:
+                state = self.rpc.call({
+                    "op": "quota_wait", "request_id": req_id, "conn_id": conn_id,
+                })
+            except RPCError as exc:
+                # A manager restart/shutdown can reject one poll while its
+                # database is closing.  That is not a durable answer: keep
+                # waiting and let the reconnect deliver the real state.
+                if self.stopping.is_set():
+                    return "closed"
+                self.log(f"quota_wait retry for {req_id}: {exc}")
+                time.sleep(0.1)
+                continue
+            if state.get("terminated"):
+                self._write_line(sock, {
+                    "type": "error", "id": req_id, "error": "worker_died",
+                })
+                return "terminated"
+            if state.get("cancelled"):
+                self._write_line(sock, {
+                    "type": "cancelled", "id": req_id,
+                    "cancelled": True, "reason": "cancelled_while_waiting",
+                })
+                return "cancelled"
+            if state.get("completed"):
+                # Defensive: only reachable if an idempotent registration
+                # retry observes an already-recorded completion.  Never
+                # execute business work a second time.
+                return "closed"
+            if state.get("quota_state") == "granted":
+                if state.get("paused"):
+                    # Final checkpoint: still granted, still no work done.
+                    try:
+                        chk = self.rpc.call({
+                            "op": "quota_before_exec", "request_id": req_id,
+                        })
+                    except RPCError as exc:
+                        self.log(f"quota_before_exec retry for {req_id}: {exc}")
+                        time.sleep(0.1)
+                        continue
+                    if chk.get("cancelled"):
+                        self._write_line(sock, {
+                            "type": "cancelled", "id": req_id,
+                            "cancelled": True, "reason": "cancelled_while_waiting",
+                        })
+                        return "cancelled"
+                    if not chk.get("go"):
+                        self._hold_for_test(req_id)
+                return "granted"
+            time.sleep(0.02)
 
     def _handle_ack(self, sock: socket.socket, msg: dict) -> None:
         req_id = str(msg.get("id", ""))

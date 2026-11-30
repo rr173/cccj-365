@@ -53,7 +53,46 @@ accept 的瞬间决定，之后永不改变：
 * 实例标记为 `crashed`，受影响的开放连接在 `/status` 的 `crashed_connections` 中可见；
 * 这些连接上未确认的请求保留在 `unacked_requests` 中，**不会被自动转给别的进程重放**，
   请求行仍归属于已死的实例与版本；
-* 之后管理员可回退；对老请求的 ACK 仍可经新进程持久化（幂等、不触发业务）。
+* 之后管理员可回退；对老请求的 ACK 仍可经新进程持久化（幂等、不触发业务）；
+* 该进程占用的**执行额度立即归还**，它仍在等待或执行的请求被标记为
+  `worker_died`（归属保留），并立即让位给其它进程的等待请求。
+
+## 跨版本共享执行额度（换版限流）
+
+换版期间新旧连接会同时压向下游。启用额度后，**所有工作版本、所有工作进程、所有连接**
+共用同一份额度（持久化在 SQLite 中，非进程内计数），因此旧版和新版的在途请求一起计入
+同一个池子。
+
+* **配置（必须先于接收业务流量）**：
+  `PUT /quota/config {"global_limit": N, "groups": {"default": a, "batch": b}}`。
+  必须包含 `default`；上限为非负整数，`0` 表示暂停授予；配置后启用额度。
+  随后可随时 `PUT /quota/global`、`PUT /quota/groups/{group}` 调整上限。
+* **业务请求归属**：TCP 请求可带 `"group": "<name>"`，省略归 `default`；未知组返回
+  `{"type":"error","error":"unknown_group",...}`，不登记、不执行。
+  健康探测（trial 探测端口）与 ACK 不占额度。
+* **等待与授予**：请求登记后先进入 `waiting`，取得**全局与所属组两级**额度后进入
+  `granted` 才执行。每次授予按**持久登记顺序**（`registered_at, id`）挑选，
+  跳过本组已满者（让其它的组继续推进），全局用尽即停止。
+* **下调上限**：已授予的请求继续执行并正常完成；占用 `>=` 新上限时不再授予新请求，
+  直到占用降到上限以下。
+* **暂停点（测试用）**：对已启用额度的请求使用 `POST /requests/{id}/pause`，工作进程会在
+  **已取得额度、尚未开始业务**处挂起，`/quota/executing` 中可见其为 `granted` 且 `paused`，
+  直到 `POST /requests/{id}/release`。
+* **取消**：`POST /quota/requests/{id}/cancel` 仅对仍在 `waiting` 的请求生效，成功即
+  `{"cancelled": true}`，该请求永不执行，原 TCP 连接收到带请求 ID 的
+  `{"type":"cancelled","id":...}`；若已在 `granted`/完成，则返回
+  `{"cancelled": false, "reason": "too_late"}`。取消与授予相遇时以事务中实际生效者为准。
+* **归还**：业务工作结束（`request_completed`）即在同事务内归还额度；客户端持久 ACK 语义不变。
+* **查询**：`GET /quota`（总览、各组用量、`waiting`/`executing` 列表）、
+  `GET /quota/waiting`、`GET /quota/executing`；`GET /requests` 每行新增
+  `outcome`（`completed` / `cancelled_while_waiting` / `worker_died` / `executing` / `waiting`）
+  与 `quota_state`。
+* **未启用时**：配置为 `enabled:false` 时不参与额度，回复与旧协议逐字节一致（无新增字段）。
+* **进程死亡 vs 管理服务重启**：
+  * 工作进程死亡：只归还**它**占用的额度，并把它仍在等待/执行的请求标记为
+    `worker_died`，归属保留；其它进程的已授予额度不受影响。
+  * 管理服务重启：**不归还任何额度**；存活进程已取得的额度仍有效，已登记的等待请求
+    保留原顺序，每条请求仍由原进程执行至多一次。
 
 ## 管理服务自身重启
 
@@ -80,6 +119,12 @@ accept 的瞬间决定，之后永不改变：
 | `GET /instances[/{id}]` | 各版本真实进程与排空进度 |
 | `GET /connections`、`GET /requests`、`GET /publishes`、`GET /switches` | 明细查询 |
 | `POST /requests/{id}/pause` / `.../release` | 测试暂停/放行 |
+| `PUT /quota/config` `{global_limit, groups:{...}}` | 启用额度并配置各组上限（须先于业务流量） |
+| `PUT /quota/global` `{limit}` | 调整全局并发上限 |
+| `PUT /quota/groups/{group}` `{limit}` | 调整某组上限 |
+| `POST /quota/disable` | 关闭额度（释放所有等待请求） |
+| `GET /quota` / `/quota/waiting` / `/quota/executing` | 查询额度总览、等待中、执行中请求 |
+| `POST /quota/requests/{id}/cancel` | 取消仍在等待的请求 |
 | `GET /healthz` | 就绪探针 |
 
 ## 业务协议（同一 TCP 端口，换行 JSON）
@@ -90,7 +135,11 @@ accept 的瞬间决定，之后永不改变：
 ACK:   {"type": "ack", "id": "req-1"}
 ACK回复: {"type":"ack","id":"req-1","acked":true,"duplicate":false,"existed":true}
 ```
-内容以 `slow:` 开头会触发长请求，用于演示排空；普通请求按预置版本的延迟处理。
+
+请求可选带 `"group"`（启用额度时）。启用额度后回复额外携带 `"group"`；请求被管理员取消时，
+原连接收到 `{"type":"cancelled","id":"req-1","cancelled":true,...}`；未知组收到
+`{"type":"error","id":"req-1","error":"unknown_group","group":...}`。
+内容以 `slow:` 开头会触发长请求，用于演示排空与额度占用；普通请求按预置版本的延迟处理。
 
 ## 运行
 
@@ -109,13 +158,15 @@ PYTHONUSERBASE=./tools/pyuser python3 manager.py \
     --state-dir ./run --host 127.0.0.1 --port 9000 --http-port 8080
 ```
 
-端到端演示（真实多进程，覆盖旧连接跨切换、新连接进新版、长请求排空、崩溃、重启、暂停）：
+端到端演示（真实多进程，覆盖旧连接跨切换、新连接进新版、长请求排空、崩溃、重启、暂停，
+以及跨版本共享额度、组隔离与取消）：
 
 ```bash
 PYTHONUSERBASE=./tools/pyuser python3 demo.py
 ```
 
-测试（管理端本身也作为独立子进程启动，并包含真实重启用例）：
+测试（管理端本身也作为独立子进程启动，并包含真实重启用例；`tests/test_quota.py`
+覆盖换版前/后共享额度、组隔离、下调上限、暂停点、取消竞争、进程死亡与重启）：
 
 ```bash
 PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
@@ -131,4 +182,5 @@ PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
 | `presets.py` | 允许运行的预置版本白名单 |
 | `common.py` | 帧编解码、`(pid,start_time)` 进程身份工具 |
 | `demo.py` | 可运行的端到端场景演示 |
-| `tests/` | 真实多进程、含管理端重启的端到端测试 |
+| `tests/test_live_reload.py` | 换版/排空/崩溃/重启/暂停的端到端测试 |
+| `tests/test_quota.py` | 跨版本共享执行额度的端到端测试 |

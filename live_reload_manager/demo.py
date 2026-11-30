@@ -153,6 +153,80 @@ def main() -> int:
         print("after release ->", hc.read_line(timeout=10))
         hc.close()
 
+        # ---- (6) cross-version shared quota -------------------------------
+        step(6, "shared execution quota across versions, groups, and processes")
+        # A fresh state dir is cleanest for the quota narrative.
+        qsd = workdir / "quota-state"
+        qmp = start_manager(qsd, required_probes=1)
+        try:
+            qapi = qmp.http
+            print("configure quota ->", qapi.put("/quota/config", json={
+                "global_limit": 2,
+                "groups": {"default": 1, "batch": 1},
+            }).json()["global"])
+            qapi.post("/activate", json={"version": "v1"}).raise_for_status()
+            qfront = qmp.front_port
+            # v1 connection before the switch; later a v2 connection.
+            q_old = BizClient(qfront, timeout=30)
+            pub2 = qapi.post("/publish", json={"version": "v2", "required": 1}).json()
+            pt = qapi.get(f"/instances/{pub2['trial_id']}").json()
+            pc = BizClient(pt["probe_port"])
+            pc.request("qp", "probe")
+            pc.close()
+            wait_until(lambda: qapi.get("/publishes").json()[-1]["probe_count"] >= 1,
+                       label="quota probe gate")
+            qapi.post(f"/publish/{pub2['id']}/switch").raise_for_status()
+            q_new = BizClient(qfront, timeout=30)
+
+            # v1 takes the default slot; v2's default request waits on the
+            # SAME pool; a batch request still proceeds (different group).
+            q_old.send_raw({"id": "q-v1", "content": "slow:v1 job"})
+            wait_until(lambda: [r["id"] for r in qapi.get("/quota/executing").json()]
+                       == ["q-v1"], label="q-v1 granted")
+            q_new.send_raw({"id": "q-v2", "content": "v2 job"})
+            wait_until(lambda: "q-v2" in [r["id"] for r in qapi.get("/quota/waiting").json()],
+                       label="q-v2 waits behind the v1 request")
+            qb = BizClient(qfront, timeout=30)
+            qb.send_raw({"id": "q-batch", "content": "batch job", "group": "batch"})
+            print("v2 default request waits on the shared pool:",
+                  [r["id"] for r in qapi.get("/quota/waiting").json()])
+            print("batch group proceeds meanwhile ->", qb.read_line(timeout=10))
+            print("v1 slow reply ->", q_old.read_line(timeout=12), "(v1)")
+            print("v2 request now granted ->", q_new.read_line(timeout=12), "(v2)")
+
+            # Cancel a queued request: never executes, original conn told.
+            q_old.send_raw({"id": "q-hold", "content": "slow:hold"})
+            wait_until(lambda: "q-hold" in [r["id"] for r in qapi.get("/quota/executing").json()],
+                       label="q-hold granted")
+            qv = BizClient(qfront, timeout=30)
+            qv.send_raw({"id": "q-victim", "content": "must not run"})
+            wait_until(lambda: "q-victim" in [r["id"] for r in qapi.get("/quota/waiting").json()],
+                       label="q-victim waiting")
+            print("cancel q-victim ->", qapi.post("/quota/requests/q-victim/cancel").json())
+            print("  original connection ->", qv.read_line(timeout=5))
+            print("cancel an already-granted q-hold ->",
+                  qapi.post("/quota/requests/q-hold/cancel").json())
+            q_old.read_line(timeout=12)
+            for c in (q_old, q_new, qb, qv):
+                c.close()
+        finally:
+            qmp.stop()
+            import sqlite3
+            dbp = qsd / "manager.sqlite3"
+            if dbp.exists():
+                conn = sqlite3.connect(dbp)
+                sys.path.insert(0, str(PROJECT))
+                from common import proc_start_time
+                for pid, st in conn.execute(
+                    "SELECT pid, start_time FROM instances WHERE pid IS NOT NULL"
+                ):
+                    if proc_start_time(pid) == st:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                conn.close()
+
         print("\nALL DEMO SCENARIOS COMPLETED")
         print("inspect durable state:", sd / "manager.sqlite3")
         return 0

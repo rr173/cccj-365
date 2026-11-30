@@ -72,7 +72,21 @@ CREATE TABLE IF NOT EXISTS requests(
     completed_at   REAL,
     acked_at       REAL,
     acked          INTEGER NOT NULL DEFAULT 0,
-    paused         INTEGER NOT NULL DEFAULT 0
+    paused         INTEGER NOT NULL DEFAULT 0,
+    -- Quota bookkeeping.  quota_state is NULL for requests that never
+    -- participate in the shared execution quota (quota disabled, or a
+    -- health/probe request).  Otherwise it moves
+    -- waiting -> granted -> completed, or waiting -> cancelled, or
+    -- waiting|granted -> dead (owning worker process died).
+    group_name       TEXT NOT NULL DEFAULT 'default',
+    is_probe         INTEGER NOT NULL DEFAULT 0,
+    quota_state      TEXT,
+    quota_granted_at REAL,
+    quota_released_at REAL,
+    cancelled_at     REAL,
+    cancel_reason    TEXT,
+    terminated_at    REAL,
+    terminated_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS paused_requests(
     request_id TEXT PRIMARY KEY,
@@ -80,6 +94,29 @@ CREATE TABLE IF NOT EXISTS paused_requests(
     released_at REAL
 );
 """
+
+# Indexes must be created only after the additive migrations ran, because an
+# old state directory's requests table does not have the new columns yet.
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_requests_quota
+    ON requests(quota_state, registered_at);
+CREATE INDEX IF NOT EXISTS idx_requests_instance
+    ON requests(instance_id, quota_state);
+"""
+
+# Columns added after the first schema version; existing state directories
+# are migrated in place so a manager upgrade does not lose queued requests.
+_REQUEST_MIGRATIONS = [
+    ("group_name", "TEXT NOT NULL DEFAULT 'default'"),
+    ("is_probe", "INTEGER NOT NULL DEFAULT 0"),
+    ("quota_state", "TEXT"),
+    ("quota_granted_at", "REAL"),
+    ("quota_released_at", "REAL"),
+    ("cancelled_at", "REAL"),
+    ("cancel_reason", "TEXT"),
+    ("terminated_at", "REAL"),
+    ("terminated_reason", "TEXT"),
+]
 
 
 def now() -> float:
@@ -99,6 +136,21 @@ class DB:
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Apply additive column migrations to an older state directory."""
+        with self._lock:
+            cols = {
+                r["name"]
+                for r in self.conn.execute("PRAGMA table_info(requests)").fetchall()
+            }
+            for name, decl in _REQUEST_MIGRATIONS:
+                if name not in cols:
+                    self.conn.execute(
+                        f"ALTER TABLE requests ADD COLUMN {name} {decl}"
+                    )
+            self.conn.executescript(INDEXES)
 
     def close(self) -> None:
         with self._lock:
@@ -226,3 +278,90 @@ class DB:
             "SELECT * FROM requests WHERE instance_id=? AND acked=0 ORDER BY registered_at",
             (instance_id,),
         )
+
+    # -- quota configuration (stored as meta JSON) -----------------------
+    def get_quota_config(self) -> dict:
+        return self.get_meta(
+            "quota", {"enabled": False, "global_limit": 0, "groups": {}}
+        )
+
+    def set_quota_config(self, cfg: dict) -> None:
+        self.set_meta("quota", cfg)
+
+    def quota_view(self, per_group: Optional[dict] = None) -> dict:
+        cfg = self.get_quota_config()
+        groups = cfg.get("groups") or {}
+        if per_group is None:
+            per_group = {
+                name: self.group_usage(name, groups[name]["limit"])
+                for name in sorted(groups)
+            }
+        total_limit = int(cfg.get("global_limit", 0))
+        executing = self.query(
+            "SELECT * FROM requests WHERE quota_state='granted' "
+            "ORDER BY quota_granted_at, registered_at, id"
+        )
+        waiting = self.query(
+            "SELECT * FROM requests WHERE quota_state='waiting' "
+            "ORDER BY registered_at, id"
+        )
+        return {
+            "enabled": bool(cfg.get("enabled")),
+            "global": {
+                "limit": total_limit,
+                "in_use": len(executing),
+                "available": max(0, total_limit - len(executing)),
+            },
+            "groups": per_group,
+            "waiting": [self.request_view(r) for r in waiting],
+            "executing": [self.request_view(r) for r in executing],
+        }
+
+    def group_usage(self, group: str, limit: int) -> dict:
+        waiting = self.one(
+            "SELECT COUNT(*) n FROM requests WHERE quota_state='waiting' AND group_name=?",
+            (group,),
+        )["n"]
+        executing = self.one(
+            "SELECT COUNT(*) n FROM requests WHERE quota_state='granted' AND group_name=?",
+            (group,),
+        )["n"]
+        return {
+            "group": group,
+            "limit": limit,
+            "waiting": waiting,
+            "executing": executing,
+            "cancelled": self.one(
+                "SELECT COUNT(*) n FROM requests "
+                "WHERE cancelled_at IS NOT NULL AND group_name=?",
+                (group,),
+            )["n"],
+            "terminated": self.one(
+                "SELECT COUNT(*) n FROM requests "
+                "WHERE terminated_at IS NOT NULL AND group_name=?",
+                (group,),
+            )["n"],
+            "completed": self.one(
+                "SELECT COUNT(*) n FROM requests "
+                "WHERE completed_at IS NOT NULL AND group_name=?",
+                (group,),
+            )["n"],
+        }
+
+    def request_view(self, row: sqlite3.Row) -> dict:
+        """Durable request row with its externally meaningful outcome."""
+        d = dict(row)
+        if d.get("terminated_at"):
+            d["outcome"] = "worker_died"
+        elif d.get("cancelled_at"):
+            d["outcome"] = "cancelled_while_waiting"
+        elif d.get("completed_at"):
+            d["outcome"] = "completed"
+        elif d.get("quota_state") == "granted":
+            d["outcome"] = "executing"
+        elif d.get("quota_state") == "waiting":
+            d["outcome"] = "waiting"
+        else:
+            d["outcome"] = "in_progress"
+        d["quota_active"] = d.get("quota_state") is not None
+        return d

@@ -35,7 +35,7 @@ from typing import Optional
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from common import proc_start_time, recv_msg, send_msg
 from db import DB, now
@@ -63,6 +63,17 @@ class RollbackBody(BaseModel):
 
 class PauseBody(BaseModel):
     note: Optional[str] = None
+
+
+# StrictInt (not int) so booleans are rejected: limits are non-negative
+# *integers*, and ``true`` must not silently mean 1.
+class QuotaConfigBody(BaseModel):
+    groups: dict[str, StrictInt]
+    global_limit: StrictInt
+
+
+class GroupLimitBody(BaseModel):
+    limit: StrictInt
 
 
 @dataclass
@@ -119,9 +130,18 @@ class ManagerService:
     def start(self) -> None:
         self._start_rpc_server()
         self._recover()
+        # After recovery, requests that were waiting when the manager went
+        # down keep their durable order; hand out any slots that are free
+        # right now.  Surviving processes keep the grants they already
+        # hold (quota_state='granted' is untouched by recovery).
+        try:
+            self._grant_and_notify()
+        except Exception as exc:
+            self._log(f"startup quota sweep failed: {exc!r}")
         self._start_front_listener()
         threading.Thread(target=self._front_accept_loop, name="front-accept", daemon=True).start()
         threading.Thread(target=self._liveness_loop, name="liveness", daemon=True).start()
+        threading.Thread(target=self._quota_sweep_loop, name="quota-sweep", daemon=True).start()
         self._ready.set()
 
     def stop(self, *_: object) -> None:
@@ -228,6 +248,10 @@ class ManagerService:
                 return self._rpc_completed(instance_id, msg)
             if op == "ack":
                 return self._rpc_ack(msg)
+            if op == "quota_before_exec":
+                return self._rpc_before_exec(instance_id, msg)
+            if op == "quota_wait":
+                return self._rpc_quota_poll(instance_id, msg)
             if op == "conn_closed":
                 return self._rpc_conn_closed(instance_id, msg)
             if op == "ping":
@@ -241,18 +265,42 @@ class ManagerService:
         conn_id = str(msg["conn_id"])
         content = str(msg["content"])
         probe = bool(msg.get("probe"))
+        raw_group = msg.get("group")
         row = self.db.get_request(request_id)
         if row is not None:
             # Idempotent retry after an RPC reset: same request, same owner.
             if row["conn_id"] != conn_id or row["instance_id"] != instance_id:
                 return {"ok": False, "error": "request id already used by another connection"}
-            return {"ok": True, "held": bool(row["paused"])}
+            cfg = self.db.get_quota_config()
+            return {
+                "ok": True,
+                "held": bool(row["paused"]),
+                "quota": {
+                    "active": bool(cfg.get("enabled")) and not row["is_probe"],
+                    "group": row["group_name"],
+                    "state": row["quota_state"],
+                },
+            }
 
         inst = self.db.get_instance(instance_id)
-        held = False
+        state = {"held": False, "rejected": None, "state": None,
+                 "group": "default", "enabled": False}
+        grants: list[tuple[str, str]] = []
 
         def _write(c):
-            nonlocal held
+            cfg = self._cfg_in_tx(c)
+            enabled = bool(cfg.get("enabled"))
+            group_name = raw_group if isinstance(raw_group, str) and raw_group else "default"
+            if enabled and not probe:
+                # Business requests on a quota-enabled deployment must name
+                # a configured group (omission means "default"); anything
+                # else is an explicit error and creates no request row.
+                if group_name not in (cfg.get("groups") or {}):
+                    state["rejected"] = group_name
+                    return
+            quota_state = "waiting" if (enabled and not probe) else None
+            state["enabled"] = enabled and not probe
+            state["group"] = group_name
             c.execute(
                 "INSERT INTO connections(id,instance_id,version,accepted_at,state) "
                 "VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -262,21 +310,44 @@ class ManagerService:
                 "SELECT 1 FROM paused_requests WHERE request_id=? AND released_at IS NULL",
                 (request_id,),
             ).fetchone()
-            held = hold is not None
+            state["held"] = hold is not None
             c.execute(
                 "INSERT INTO requests(id,conn_id,instance_id,version,content,"
-                "registered_at,paused) VALUES(?,?,?,?,?,?,?)",
+                "registered_at,paused,group_name,is_probe,quota_state) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (request_id, conn_id, instance_id, inst["version"], content,
-                 now(), 1 if held else 0),
+                 now(), 1 if state["held"] else 0, group_name,
+                 1 if probe else 0, quota_state),
             )
+            if quota_state == "waiting":
+                grants.extend(self._grant_in_tx(c))
+                state["state"] = c.execute(
+                    "SELECT quota_state FROM requests WHERE id=?", (request_id,)
+                ).fetchone()["quota_state"]
+            else:
+                state["state"] = quota_state
 
         self.db.tx(_write)
-        return {"ok": True, "held": held}
+        if state["rejected"] is not None:
+            # Not registered at all: a clear, non-durable rejection.
+            return {"ok": True, "rejected": "unknown_group",
+                    "group": state["rejected"]}
+        self._notify_quota(granted=grants)
+        return {
+            "ok": True,
+            "held": state["held"],
+            "quota": {
+                "active": state["enabled"],
+                "group": state["group"],
+                "state": state["state"],
+            },
+        }
 
     def _rpc_completed(self, instance_id: str, msg: dict) -> dict:
         request_id = str(msg["request_id"])
         probe = bool(msg.get("probe"))
         first_completion = {"value": False}
+        grants: list[tuple[str, str]] = []
 
         def _write(c):
             row = c.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -284,6 +355,14 @@ class ManagerService:
                 raise RuntimeError("completion for unregistered request")
             if row["completed_at"] is None:
                 c.execute("UPDATE requests SET completed_at=? WHERE id=?", (now(), request_id))
+                if row["quota_state"] in ("granted", "waiting"):
+                    # Business work is done: the execution slot is returned
+                    # in the same transaction as the completion record.
+                    c.execute(
+                        "UPDATE requests SET quota_state='completed', quota_released_at=? "
+                        "WHERE id=?",
+                        (now(), request_id),
+                    )
                 first_completion["value"] = True
                 if probe:
                     c.execute(
@@ -291,9 +370,60 @@ class ManagerService:
                         "WHERE trial_id=? AND state='probing'",
                         (instance_id,),
                     )
+                grants.extend(self._grant_in_tx(c))
 
         self.db.tx(_write)
+        self._notify_quota(granted=grants)
         return {"ok": True, "first": first_completion["value"]}
+
+    def _rpc_before_exec(self, instance_id: str, msg: dict) -> dict:
+        """Final checkpoint after a grant and before business work starts.
+
+        This is where the test pause point lives for quota-enabled
+        requests: the request is durably in the ``granted`` state and has
+        not performed any work yet.
+        """
+        request_id = str(msg["request_id"])
+        row = self.db.get_request(request_id)
+        if row is None or row["instance_id"] != instance_id:
+            return {"ok": False, "error": "unknown request for this instance"}
+        if row["terminated_at"] is not None:
+            return {"ok": False, "error": "request terminated (worker died)"}
+        if row["cancelled_at"] is not None:
+            return {"ok": True, "go": False, "paused": False, "cancelled": True}
+        if row["quota_state"] != "granted":
+            return {"ok": True, "go": False, "paused": False,
+                    "cancelled": False, "waiting": True}
+        hold = self.db.one(
+            "SELECT 1 FROM paused_requests WHERE request_id=? AND released_at IS NULL",
+            (request_id,),
+        )
+        return {"ok": True, "go": hold is None, "paused": hold is not None,
+                "cancelled": False}
+
+    def _rpc_quota_poll(self, instance_id: str, msg: dict) -> dict:
+        """Read a request's current quota/pause state (used for waiting).
+
+        Workers poll this while a request is queued.  It is a pure read:
+        grants themselves are decided by the write transactions that
+        release slots or change limits, never by a poll.
+        """
+        request_id = str(msg["request_id"])
+        row = self.db.get_request(request_id)
+        if row is None or row["instance_id"] != instance_id:
+            return {"ok": False, "error": "unknown request for this instance"}
+        hold = self.db.one(
+            "SELECT 1 FROM paused_requests WHERE request_id=? AND released_at IS NULL",
+            (request_id,),
+        )
+        return {
+            "ok": True,
+            "quota_state": row["quota_state"],
+            "cancelled": row["cancelled_at"] is not None,
+            "terminated": row["terminated_at"] is not None,
+            "completed": row["completed_at"] is not None,
+            "paused": hold is not None,
+        }
 
     def _rpc_ack(self, msg: dict) -> dict:
         request_id = str(msg["request_id"])
@@ -325,6 +455,339 @@ class ManagerService:
             (now(), conn_id),
         )
         return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # shared execution quota
+    # ------------------------------------------------------------------
+    # The quota is a single durable pool in SQLite shared by every work
+    # version and every worker process.  A *grant* is the transaction that
+    # flips a request's quota_state from 'waiting' to 'granted'; it is only
+    # possible while both the global and the request's group are strictly
+    # below their limits.  All granting happens inside a BEGIN IMMEDIATE
+    # transaction, so two workers (or two manager threads, or a restart
+    # racing a worker) can never over-grant.  Waiting requests are served
+    # in durable registration order (registered_at, then id as a stable
+    # tie-break).
+
+    def _cfg_in_tx(self, c) -> dict:
+        row = c.execute("SELECT value FROM meta WHERE key='quota'").fetchone()
+        if row is None:
+            return {"enabled": False, "groups": {}}
+        cfg = json.loads(row["value"])
+        cfg.setdefault("enabled", False)
+        cfg.setdefault("groups", {})
+        return cfg
+
+    @staticmethod
+    def _usage_in_tx(c) -> tuple[int, dict[str, int]]:
+        total = c.execute(
+            "SELECT COUNT(*) n FROM requests WHERE quota_state='granted'"
+        ).fetchone()["n"]
+        rows = c.execute(
+            "SELECT group_name, COUNT(*) n FROM requests "
+            "WHERE quota_state='granted' GROUP BY group_name"
+        ).fetchall()
+        return total, {r["group_name"]: r["n"] for r in rows}
+
+    def _grant_in_tx(self, c) -> list[tuple[str, str]]:
+        """Grant as many waiting requests as the two levels allow.
+
+        Returns ``[(instance_id, request_id), ...]`` for the requests that
+        were granted by *this* call, so the manager can wake their owning
+        worker processes.  Must only be called inside a write transaction.
+
+        Selection order is durable registration order; a request is
+        skipped when its own group is full (another group may still make
+        progress) and no grant is possible once the global limit is used
+        up.  A lowered limit therefore simply stops new grants until the
+        usage drops below it; already-granted requests keep their slots.
+        """
+        cfg = self._cfg_in_tx(c)
+        if not cfg.get("enabled"):
+            return []
+        groups = cfg.get("groups") or {}
+        global_limit = int(cfg.get("global_limit", 0))
+        total, per_group = self._usage_in_tx(c)
+        waiting = c.execute(
+            "SELECT id, instance_id, group_name FROM requests "
+            "WHERE quota_state='waiting' ORDER BY registered_at, id"
+        ).fetchall()
+        granted: list[tuple[str, str]] = []
+        for row in waiting:
+            group = row["group_name"]
+            if group not in groups:
+                continue  # an unconfigured group can never be granted
+            if total >= global_limit:
+                break  # global pool exhausted: nothing more is eligible
+            if per_group.get(group, 0) >= groups[group]["limit"]:
+                continue  # this group is full, but later groups may not be
+            c.execute(
+                "UPDATE requests SET quota_state='granted', quota_granted_at=? "
+                "WHERE id=? AND quota_state='waiting'",
+                (now(), row["id"]),
+            )
+            total += 1
+            per_group[group] = per_group.get(group, 0) + 1
+            granted.append((row["instance_id"], row["id"]))
+        return granted
+
+    @staticmethod
+    def _terminate_requests_in_tx(c, instance_id: str, reason: str) -> None:
+        """Mark an instance's waiting/executing requests as terminated.
+
+        Ownership (instance_id, version, connection) is deliberately kept
+        so the requests stay queryable and remain owned by the dead
+        process; nobody will replay them.
+        """
+        c.execute(
+            "UPDATE requests SET quota_state='dead', terminated_at=?, "
+            "terminated_reason=? WHERE instance_id=? "
+            "AND quota_state IN ('waiting','granted')",
+            (now(), reason, instance_id),
+        )
+
+    def _grant_and_notify(self) -> list[tuple[str, str]]:
+        grants: list[tuple[str, str]] = []
+
+        def _write(c):
+            grants.extend(self._grant_in_tx(c))
+
+        self.db.tx(_write)
+        self._notify_quota(granted=grants)
+        return grants
+
+    def _quota_sweep_loop(self) -> None:
+        """Periodic safety net: re-evaluate waiting requests.
+
+        Normal progress is event-driven (registration, completion, limit
+        change, worker death), all of which call ``_grant_in_tx`` inside
+        their own transaction.  This sweep only exists so a lost wake
+        hint -- e.g. a control message that raced a crash -- cannot strand
+        a queued request; it re-runs the same transactional grant rule.
+        """
+        while not self._stop.is_set():
+            time.sleep(0.25)
+            if self._stop.is_set():
+                return
+            try:
+                if self.db.one(
+                    "SELECT 1 FROM requests WHERE quota_state='waiting' LIMIT 1"
+                ) is not None:
+                    self._grant_and_notify()
+            except Exception as exc:
+                self._log(f"quota sweep error (continuing): {exc!r}")
+
+    def _notify_quota(self, granted: list[tuple[str, str]],
+                      cancelled: dict[str, str] | None = None) -> None:
+        """Wake the worker processes that own newly granted/cancelled rows.
+
+        Workers do not trust these messages as state: they are only a
+        prompt to re-read durable state, so a message lost during a
+        manager restart costs latency, never correctness.
+        """
+        by_instance: dict[str, dict[str, list[str]]] = {}
+        for instance_id, request_id in granted:
+            by_instance.setdefault(instance_id, {}).setdefault(
+                "quota_granted", []
+            ).append(request_id)
+        for request_id, instance_id in (cancelled or {}).items():
+            by_instance.setdefault(instance_id, {}).setdefault(
+                "quota_cancelled", []
+            ).append(request_id)
+        for instance_id, ops in by_instance.items():
+            handle = self._handles.get(instance_id)
+            if handle is None:
+                continue
+            for op, request_ids in ops.items():
+                self._send_control(handle, {"op": op, "request_ids": request_ids})
+
+    # -- quota administration -------------------------------------------
+    @staticmethod
+    def _validate_limit(value: object, label: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise HTTPException(400, f"{label} must be an integer")
+        if value < 0:
+            raise HTTPException(400, f"{label} must be >= 0")
+        return value
+
+    def configure_quota(self, groups: dict[str, int],
+                        global_limit: int) -> dict:
+        """Enable the quota and (re)configure business groups.
+
+        Must be called before the deployment starts accepting business
+        traffic.  ``default`` is mandatory: any request that omits
+        ``group`` lands there.  Groups may not be removed while requests
+        are still waiting/executing under them.
+        """
+        if not isinstance(groups, dict):
+            raise HTTPException(400, "groups must be an object")
+        cleaned: dict[str, dict] = {}
+        for name, limit in groups.items():
+            if not isinstance(name, str) or not name:
+                raise HTTPException(400, "group names must be non-empty strings")
+            cleaned[name] = {"limit": self._validate_limit(limit, f"limit for {name!r}")}
+        if "default" not in cleaned:
+            raise HTTPException(400, "quota configuration must include the 'default' group")
+        global_limit = self._validate_limit(global_limit, "global_limit")
+        with self._op_lock:
+            grants: list[tuple[str, str]] = []
+
+            def _write(c):
+                cfg = self._cfg_in_tx(c)
+                for g in set(cfg.get("groups", {})) - set(cleaned):
+                    pending = c.execute(
+                        "SELECT COUNT(*) n FROM requests WHERE group_name=? "
+                        "AND quota_state IN ('waiting','granted')",
+                        (g,),
+                    ).fetchone()["n"]
+                    if pending:
+                        raise HTTPException(
+                            409,
+                            f"cannot remove group {g!r}: {pending} request(s) still "
+                            "waiting/executing",
+                        )
+                c.execute(
+                    "INSERT INTO meta(key,value) VALUES('quota',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps({"enabled": True, "global_limit": global_limit,
+                                 "groups": cleaned}),),
+                )
+                grants.extend(self._grant_in_tx(c))
+
+            self.db.tx(_write)
+            self._notify_quota(granted=grants)
+            self._log(f"quota enabled global={global_limit} groups={cleaned}")
+            return self.db.quota_view()
+
+    def set_quota_limit(self, group: str, limit: int) -> dict:
+        limit = self._validate_limit(limit, "limit")
+        with self._op_lock:
+            grants: list[tuple[str, str]] = []
+
+            def _write(c):
+                cfg = self._cfg_in_tx(c)
+                if not cfg.get("enabled"):
+                    raise HTTPException(409, "quota is not enabled; configure it first")
+                if group not in (cfg.get("groups") or {}):
+                    raise HTTPException(404, f"unknown group {group!r}")
+                cfg["groups"][group] = {"limit": limit}
+                c.execute(
+                    "INSERT INTO meta(key,value) VALUES('quota',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps(cfg),),
+                )
+                grants.extend(self._grant_in_tx(c))
+
+            self.db.tx(_write)
+            self._notify_quota(granted=grants)
+            self._log(f"quota group {group} limit -> {limit}")
+            return self.db.quota_view()
+
+    def set_global_limit(self, limit: int) -> dict:
+        limit = self._validate_limit(limit, "global_limit")
+        with self._op_lock:
+            grants: list[tuple[str, str]] = []
+
+            def _write(c):
+                cfg = self._cfg_in_tx(c)
+                if not cfg.get("enabled"):
+                    raise HTTPException(409, "quota is not enabled; configure it first")
+                cfg["global_limit"] = limit
+                c.execute(
+                    "INSERT INTO meta(key,value) VALUES('quota',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps(cfg),),
+                )
+                grants.extend(self._grant_in_tx(c))
+
+            self.db.tx(_write)
+            self._notify_quota(granted=grants)
+            self._log(f"quota global limit -> {limit}")
+            return self.db.quota_view()
+
+    def disable_quota(self) -> dict:
+        with self._op_lock:
+            grants: list[tuple[str, str]] = []
+
+            def _write(c):
+                cfg = self._cfg_in_tx(c)
+                # With the quota gone, nothing may stay queued forever:
+                # release every waiting request (limits no longer apply).
+                rows = c.execute(
+                    "SELECT id, instance_id FROM requests WHERE quota_state='waiting'"
+                ).fetchall()
+                for row in rows:
+                    c.execute(
+                        "UPDATE requests SET quota_state='granted', quota_granted_at=? "
+                        "WHERE id=?",
+                        (now(), row["id"]),
+                    )
+                    grants.append((row["instance_id"], row["id"]))
+                c.execute(
+                    "INSERT INTO meta(key,value) VALUES('quota',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (json.dumps({"enabled": False,
+                                 "global_limit": cfg.get("global_limit", 0),
+                                 "groups": cfg.get("groups", {})}),),
+                )
+
+            self.db.tx(_write)
+            self._notify_quota(granted=grants)
+            self._log("quota disabled; waiting requests released")
+            return self.db.quota_view()
+
+    def cancel_request(self, request_id: str) -> dict:
+        """Admin cancel of a *waiting* request.
+
+        Cancelling a still-waiting request is a durable tombstone: it can
+        never be granted afterwards, and the owning worker reports the
+        cancellation over the original TCP connection.  Cancelling a
+        request that already holds a slot (granted) or has completed is
+        explicitly too late -- the grant that actually happened wins.
+        """
+        outcome: dict = {}
+        with self._op_lock:
+            def _write(c):
+                row = c.execute(
+                    "SELECT * FROM requests WHERE id=?", (request_id,)
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(404, f"unknown request {request_id!r}")
+                outcome["instance_id"] = row["instance_id"]
+                outcome["group"] = row["group_name"]
+                if row["cancelled_at"] is not None:
+                    outcome.update(cancelled=True, reason="already_cancelled")
+                    return
+                if row["terminated_at"] is not None:
+                    outcome.update(cancelled=False, reason="worker_died")
+                    return
+                if row["quota_state"] != "waiting" or row["completed_at"] is not None:
+                    outcome.update(cancelled=False, reason="too_late")
+                    return
+                c.execute(
+                    "UPDATE requests SET quota_state='cancelled', cancelled_at=?, "
+                    "cancel_reason='admin_cancel' WHERE id=?",
+                    (now(), request_id),
+                )
+                outcome.update(cancelled=True, reason="cancelled")
+
+            self.db.tx(_write)
+            if outcome.get("cancelled"):
+                self._notify_quota(
+                    granted=[],
+                    cancelled={request_id: outcome["instance_id"]},
+                )
+            self._log(f"cancel {request_id}: {outcome.get('reason')}")
+            return {"request_id": request_id, **outcome}
+
+    def quota_status(self) -> dict:
+        cfg = self.db.get_quota_config()
+        groups = cfg.get("groups") or {}
+        per_group = {
+            name: self.db.group_usage(name, groups[name]["limit"])
+            for name in sorted(groups)
+        }
+        return self.db.quota_view(per_group=per_group)
 
     # ------------------------------------------------------------------
     # front door: one listening socket, version chosen at accept() time
@@ -583,14 +1046,14 @@ class ManagerService:
             cur = c.execute(
                 "SELECT state FROM instances WHERE id=?", (handle.instance_id,)
             ).fetchone()
-            if cur is not None and cur["state"] in (
+            if cur is not None and cur["state"] not in (
                 "crashed", "exited", "cancelled"
             ):
-                return
-            c.execute(
-                "UPDATE instances SET state=?, exited_at=?, exit_code=?, note=? WHERE id=?",
-                (new_state, now(), exit_code, note, handle.instance_id),
-            )
+                c.execute(
+                    "UPDATE instances SET state=?, exited_at=?, exit_code=?, note=? "
+                    "WHERE id=?",
+                    (new_state, now(), exit_code, note, handle.instance_id),
+                )
             if crashed and not intentional:
                 # Affected connections become visible; their requests are
                 # deliberately NOT reassigned or replayed.
@@ -599,8 +1062,21 @@ class ManagerService:
                     "WHERE instance_id=? AND state='open'",
                     (handle.instance_id,),
                 )
+            # Reclaim whatever this process still held: executing requests
+            # release their slots, and both waiting and executing requests
+            # become terminated-by-worker-death records.  Ownership is
+            # preserved.  Freed capacity is immediately offered to other
+            # processes' waiting requests.
+            self._terminate_requests_in_tx(
+                c, handle.instance_id,
+                "worker process died" if (crashed and not intentional)
+                else "worker process exited",
+            )
+            grants.extend(self._grant_in_tx(c))
 
+        grants: list[tuple[str, str]] = []
         self.db.tx(_write)
+        self._notify_quota(granted=grants)
         handle.alive = False
         with self._handles_lock:
             self._handles.pop(handle.instance_id, None)
@@ -634,6 +1110,17 @@ class ManagerService:
                 handle.instance_id, state="cancelled", exited_at=now(),
                 note="cancelled before switch",
             )
+        # An intentionally terminated process must not leak quota either.
+        grants: list[tuple[str, str]] = []
+
+        def _reclaim(c):
+            self._terminate_requests_in_tx(
+                c, handle.instance_id, "worker process terminated"
+            )
+            grants.extend(self._grant_in_tx(c))
+
+        self.db.tx(_reclaim)
+        self._notify_quota(granted=grants)
         with self._handles_lock:
             self._handles.pop(handle.instance_id, None)
 
@@ -703,8 +1190,20 @@ class ManagerService:
                     "UPDATE connections SET state='crashed' WHERE instance_id=? AND state='open'",
                     (row["id"],),
                 )
+            # A process found dead during recovery is treated exactly like
+            # one found dead by the liveness loop: its slots are reclaimed
+            # and its requests are terminated, never replayed.
+            c.execute(
+                "UPDATE requests SET quota_state='dead', terminated_at=?, "
+                "terminated_reason=? WHERE instance_id=? "
+                "AND quota_state IN ('waiting','granted')",
+                (now(), reason, row["id"]),
+            )
+            grants.extend(self._grant_in_tx(c))
 
+        grants: list[tuple[str, str]] = []
         self.db.tx(_write)
+        self._notify_quota(granted=grants)
         self._log(f"abandoned {row['id']}: {reason}")
 
     # ------------------------------------------------------------------
@@ -986,7 +1485,8 @@ class ManagerService:
             "active_publication": dict(pub) if pub else None,
             "presets": sorted(PRESETS),
             "instances": instances,
-            "unacked_requests": [dict(r) for r in unacked],
+            "quota": self.quota_status(),
+            "unacked_requests": [self.db.request_view(r) for r in unacked],
             "crashed_connections": [dict(r) for r in crashed],
             "counts": {
                 "requests_total": self.db.query("SELECT COUNT(*) n FROM requests")[0]["n"],
@@ -1108,7 +1608,8 @@ def create_app(service: ManagerService) -> FastAPI:
             sql += " AND instance_id=?"
             args.append(instance_id)
         sql += " ORDER BY registered_at"
-        return [dict(r) for r in service.db.query(sql, tuple(args))]
+        return [service.db.request_view(r)
+                for r in service.db.query(sql, tuple(args))]
 
     @app.get("/publishes")
     def publishes():
@@ -1117,6 +1618,44 @@ def create_app(service: ManagerService) -> FastAPI:
     @app.get("/switches")
     def switches():
         return [dict(r) for r in service.db.query("SELECT * FROM switches ORDER BY at")]
+
+    # ---- shared execution quota (admin API) --------------------------
+    @app.get("/quota")
+    def quota_status():
+        return service.quota_status()
+
+    @app.put("/quota/config")
+    def quota_config(body: QuotaConfigBody):
+        """Enable the quota and set every business group's limit.
+
+        Must be called before the deployment starts taking business
+        traffic; afterwards individual limits may still be changed.
+        """
+        return service.configure_quota(body.groups, body.global_limit)
+
+    @app.put("/quota/groups/{group}")
+    def quota_group_limit(group: str, body: GroupLimitBody):
+        return service.set_quota_limit(group, body.limit)
+
+    @app.put("/quota/global")
+    def quota_global_limit(body: GroupLimitBody):
+        return service.set_global_limit(body.limit)
+
+    @app.post("/quota/disable")
+    def quota_disable():
+        return service.disable_quota()
+
+    @app.get("/quota/waiting")
+    def quota_waiting():
+        return service.quota_status()["waiting"]
+
+    @app.get("/quota/executing")
+    def quota_executing():
+        return service.quota_status()["executing"]
+
+    @app.post("/quota/requests/{request_id}/cancel")
+    def quota_cancel(request_id: str):
+        return service.cancel_request(request_id)
 
     @app.post("/requests/{request_id}/pause")
     def pause_request(request_id: str, body: Optional[PauseBody] = None):
