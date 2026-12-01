@@ -127,6 +127,50 @@ CREATE TABLE IF NOT EXISTS job_attempts(
     reason      TEXT,
     PRIMARY KEY(job_id, attempt_no)
 );
+-- Downstream pull subscriptions for job-final-state notifications.  A
+-- subscription is created for a set of business groups, may have that set
+-- replaced, and may be closed permanently (never reopened; a downstream
+-- that comes back gets a brand-new id).
+CREATE TABLE IF NOT EXISTS subscriptions(
+    id         TEXT PRIMARY KEY,
+    name       TEXT,
+    group_set  TEXT NOT NULL,           -- JSON array of business group names
+    state      TEXT NOT NULL,           -- 'active' | 'closed'
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    closed_at  REAL
+);
+-- One event per job final state (success, or termination after the retry
+-- budget is spent), created inside the SAME transaction that persists the
+-- final state.  Its id is the stable notification id every matching
+-- subscription sees.  UNIQUE(job_id) makes repeated emission attempts
+-- harmless (duplicate worker reports never reach this code anyway).
+CREATE TABLE IF NOT EXISTS notification_events(
+    id                TEXT PRIMARY KEY,
+    job_id            TEXT NOT NULL UNIQUE,
+    group_name        TEXT NOT NULL,
+    outcome           TEXT NOT NULL,      -- 'succeeded' | 'terminated'
+    result            TEXT,
+    result_version    TEXT,
+    terminated_reason TEXT,
+    final_at          REAL NOT NULL,      -- when the final state became durable
+    seq               INTEGER NOT NULL UNIQUE,  -- durable final-state order
+    created_at        REAL NOT NULL
+);
+-- Per-subscription copy of a notification.  The whole row is deleted (via
+-- cascade) once every subscription acknowledged or abandoned the event.
+CREATE TABLE IF NOT EXISTS notification_deliveries(
+    notification_id  TEXT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
+    subscription_id  TEXT NOT NULL,
+    seq              INTEGER NOT NULL,    -- copy of the event's seq (indexed order)
+    state            TEXT NOT NULL,       -- pending|claimed|acked|abandoned
+    claim_token      TEXT,
+    claimed_at       REAL,
+    claim_expires_at REAL,
+    acked_at         REAL,
+    created_at       REAL NOT NULL,
+    PRIMARY KEY(notification_id, subscription_id)
+);
 """
 
 # Indexes must be created only after the additive migrations ran, because an
@@ -136,6 +180,10 @@ CREATE INDEX IF NOT EXISTS idx_requests_quota
     ON requests(quota_state, registered_at);
 CREATE INDEX IF NOT EXISTS idx_requests_instance
     ON requests(instance_id, quota_state);
+-- Claims only ever touch the calling subscription's own rows; they never
+-- scan the jobs table or other subscriptions' backlog.
+CREATE INDEX IF NOT EXISTS idx_deliveries_claim
+    ON notification_deliveries(subscription_id, state, claim_expires_at, seq);
 """
 
 # Columns added after the first schema version; existing state directories

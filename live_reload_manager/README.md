@@ -139,6 +139,58 @@ curl -sX POST localhost:$HTTP/jobs -H 'content-type: application/json' \
 curl -s localhost:$HTTP/jobs/job-1                           # 状态/尝试/结果
 ```
 
+## 作业终局通知（按业务组订阅的拉取接口）
+
+归档、运营等下游系统不需要知道作业 ID、也不需要轮询作业列表：各自创建**订阅**，
+按业务组领取并确认作业终局通知。作业**成功**或**用尽重试次数而终止**时，在终局
+落库的**同一个事务**里，按那一刻生效的订阅与组规则产生通知——通知存在当且仅当
+终局已落库；工作进程重复上报不会产生第二条通知。
+
+* **订阅管理**：`POST /subscriptions {"name"?, "groups": [...]}` 创建（201，
+  ID 每次都是新生成的）；`PUT /subscriptions/{id}/groups {"groups": [...]}`
+  整体替换组集合；`POST /subscriptions/{id}/close` 永久关闭（幂等）。
+  `GET /subscriptions[/{id}]` 查看订阅与待领/已领计数。
+* **终局即分流**：每个匹配订阅各自收到**同一条通知**（相同的稳定通知 ID），
+  内容含通知 ID、作业 ID、业务组和已落库的终局信息（`outcome=succeeded` 时带
+  `result`/`result_version`，`outcome=terminated` 时带 `terminated_reason`）。
+  首次失败进入重试**不**产生通知。
+* **不补发、不撤回**：创建订阅不补发已结束的作业；改组规则只影响之后的终局——
+  已产生的待确认通知不撤回，按旧规则漏过的也不补发。关闭后该订阅的剩余通知与
+  领取资格被放弃（其它订阅不受影响）；同一下游重新开通时使用**新的订阅 ID**。
+* **领取**：`POST /subscriptions/{id}/claims {"limit"?, "lease_seconds"?}`
+  一次领取有限批（默认 10 条，上限 500；租约默认 30 秒，上限 3600），按
+  **终局落库顺序**从当前可领取的通知中取。每条返回本次领取的 `claim_token`
+  与到期时间 `claim_expires_at`。同一订阅可有多个消费者并行：租约有效期内
+  一条通知只会被其中一个领取，其它通知可继续发出、独立确认。到期未确认的
+  通知重新可领，**通知 ID 不变、领取凭据换新**。
+* **确认**：`POST /subscriptions/{id}/acks {"notification_id", "claim_token"}`。
+  只有本订阅当前有效领取的凭据能确认；过期、已使用或其它订阅的凭据都不能
+  改变状态。回复用 `acked` 与 `reason` 明确告知是否生效：
+  `acked`（生效）、`already_acked`（同一凭据重复确认，幂等）、
+  `stale_token`（凭据不符）、`expired`（租约已过期）、
+  `not_claimed`（未领取）、`unknown_notification`（从未投递或已全部结清回收）。
+* **重启与积压**：终局、领取、确认都先落库再回复，管理服务在回复前退出时，
+  下次启动保持相应事实（已领取的在租约内不会被重复发出，过期领取按新凭据
+  重发）。下游停机积压通知时，作业的执行、额度归还与终局查询不等它恢复；
+  领取只按订阅索引取自己的可领行，不逐条扫描历史作业或其它订阅的积压。
+* **回收**：一条通知对所有相关订阅都已确认或放弃后，其投递数据即被回收；
+  原作业与尝试记录仍可查询。
+
+调用示例：
+
+```bash
+SUB=$(curl -sX POST localhost:$HTTP/subscriptions -H 'content-type: application/json' \
+      -d '{"name":"archive","groups":["batch"]}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -sX POST localhost:$HTTP/subscriptions/$SUB/claims \
+     -H 'content-type: application/json' -d '{"limit":5,"lease_seconds":60}'
+# -> {"claims":[{"notification_id":"ntf-...","job_id":"job-1","group":"batch",
+#      "outcome":"succeeded","result":"v1:HELLO","result_version":"v1",
+#      "claim_token":"...","claim_expires_at":...}, ...]}
+curl -sX POST localhost:$HTTP/subscriptions/$SUB/acks -H 'content-type: application/json' \
+     -d '{"notification_id":"ntf-...","claim_token":"..."}'
+# -> {"notification_id":"ntf-...","acked":true,"reason":"acked"}
+```
+
 ## 管理服务自身重启
 
 工作进程不是管理进程的线程，而是独立 OS 进程，管理端死掉不影响它们手上的连接。重启后：
@@ -163,6 +215,12 @@ curl -s localhost:$HTTP/jobs/job-1                           # 状态/尝试/结
 | `GET /status` | 总览：当前版本、实例、未确认请求、崩溃连接、计数 |
 | `POST /jobs` `{id, content, group?}` | 提交持久后台作业；回执仅在落库后返回 |
 | `GET /jobs` / `GET /jobs/{id}` | 作业状态、各次尝试的进程与版本、结果或终止原因 |
+| `POST /subscriptions` `{name?, groups:[...]}` | 创建终局通知订阅（新 ID，不补发已结束作业） |
+| `PUT /subscriptions/{id}/groups` `{groups:[...]}` | 替换组集合（只影响之后的终局） |
+| `POST /subscriptions/{id}/close` | 永久关闭订阅（幂等；放弃其剩余通知） |
+| `POST /subscriptions/{id}/claims` `{limit?, lease_seconds?}` | 按终局落库顺序领取一批通知，返回领取凭据与到期时间 |
+| `POST /subscriptions/{id}/acks` `{notification_id, claim_token}` | 确认一条已领取通知；回复告知是否生效 |
+| `GET /subscriptions[/{id}]` | 订阅列表/详情与待领、已领计数 |
 | `GET /instances[/{id}]` | 各版本真实进程与排空进度 |
 | `GET /connections`、`GET /requests`、`GET /publishes`、`GET /switches` | 明细查询 |
 | `POST /requests/{id}/pause` / `.../release` | 测试暂停/放行 |
@@ -215,7 +273,9 @@ PYTHONUSERBASE=./tools/pyuser python3 demo.py
 测试（管理端本身也作为独立子进程启动，并包含真实重启用例；`tests/test_quota.py`
 覆盖换版前/后共享额度、组隔离、下调上限、暂停点、取消竞争、进程死亡与重启；
 `tests/test_jobs.py` 覆盖回执丢失后的重送、并发重送、作业与普通请求竞争额度、
-无 TCP 连接的旧工作进程收尾，以及同一作业在管理服务重启与执行进程死亡时的不同结果）：
+无 TCP 连接的旧工作进程收尾，以及同一作业在管理服务重启与执行进程死亡时的不同结果；
+`tests/test_notifications.py` 覆盖两个订阅互不影响地处理同一终局、改组规则前后的
+分流、管理服务重启后过期领取与旧凭据的行为、关闭订阅与投递数据回收）：
 
 ```bash
 PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
@@ -225,6 +285,7 @@ PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/ -q
 
 ```bash
 PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/test_jobs.py -q
+PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/test_notifications.py -q
 ```
 
 ## 文件
@@ -240,3 +301,4 @@ PYTHONUSERBASE=./tools/pyuser python3 -m pytest tests/test_jobs.py -q
 | `tests/test_live_reload.py` | 换版/排空/崩溃/重启/暂停的端到端测试 |
 | `tests/test_quota.py` | 跨版本共享执行额度的端到端测试 |
 | `tests/test_jobs.py` | 持久后台作业的端到端测试（回执/重送竞争/额度竞争/排空/死亡/重启） |
+| `tests/test_notifications.py` | 终局通知订阅的端到端测试（双订阅/改规则/重启后领取与确认/关闭与回收） |

@@ -49,6 +49,11 @@ WORKER_SCRIPT = os.path.join(PROJECT_DIR, "worker.py")
 # death is final.
 MAX_JOB_ATTEMPTS = 2
 
+# Notification claim leases are bounded so a downstream cannot park a
+# notification forever; the batch limit keeps one claim call cheap.
+MAX_CLAIM_BATCH = 500
+MAX_CLAIM_LEASE_SECONDS = 3600
+
 
 # -----------------------------------------------------------------------
 # data models
@@ -85,6 +90,25 @@ class JobBody(BaseModel):
     id: str
     content: str
     group: Optional[str] = None
+
+
+class SubscriptionBody(BaseModel):
+    name: Optional[str] = None
+    groups: list[str] = []
+
+
+class SubscriptionGroupsBody(BaseModel):
+    groups: list[str]
+
+
+class ClaimBody(BaseModel):
+    limit: Optional[StrictInt] = None
+    lease_seconds: Optional[StrictInt] = None
+
+
+class AckBody(BaseModel):
+    notification_id: str
+    claim_token: str
 
 
 @dataclass
@@ -674,6 +698,7 @@ class ManagerService:
                     "terminated_reason='retry limit reached' WHERE id=?",
                     (now(), row["id"]),
                 )
+                ManagerService._emit_job_final_in_tx(c, row["id"])
                 continue
             c.execute(
                 "UPDATE jobs SET status='taken', attempt_no=?, instance_id=?, "
@@ -730,6 +755,7 @@ class ManagerService:
             if row["attempt_no"] < MAX_JOB_ATTEMPTS:
                 # Keep attempt_no == 1 so the retry is attempt 2; the next
                 # takeover decides the instance.  Reset the take fields.
+                # A requeue is NOT a final state: no notification is emitted.
                 c.execute(
                     "UPDATE jobs SET status='waiting', enqueued_at=?, "
                     "instance_id=NULL, version=NULL, taken_at=NULL WHERE id=?",
@@ -741,6 +767,7 @@ class ManagerService:
                     "terminated_reason=? WHERE id=?",
                     (now(), f"{reason} (retry exhausted)", row["id"]),
                 )
+                ManagerService._emit_job_final_in_tx(c, row["id"])
 
     def _admit_jobs(self) -> list[tuple[str, str]]:
         """Run one scheduling pass for waiting background jobs.
@@ -914,14 +941,363 @@ class ManagerService:
                 (now(), result, job_id, attempt_no),
             )
             applied["value"] = True
-            # The slot is returned in the same transaction that makes the
-            # result durable.
+            # The durable success is fanned out to matching subscriptions
+            # in the same transaction; the slot is returned there too.
+            ManagerService._emit_job_final_in_tx(c, job_id)
             grants.extend(self._grant_in_tx(c))
 
         self.db.tx(_write)
         self._notify_quota(granted=grants)
         return {"ok": True, "applied": applied["value"],
                 "status": applied["status"]}
+
+    # ------------------------------------------------------------------
+    # job-final-state notifications: per-group pull subscriptions
+    # ------------------------------------------------------------------
+    # A background job reaches its final state exactly once (success, or
+    # termination after the retry budget is spent).  That transition is
+    # fanned out -- inside the SAME transaction that persists the final
+    # state -- to every active subscription whose group set contains the
+    # job's group at that moment.  Downstreams then pull and acknowledge
+    # their own deliveries: they never learn job ids in advance, never
+    # poll the job list, and never block job execution, quota return, or
+    # final-state queries while they are down.
+
+    @staticmethod
+    def _emit_job_final_in_tx(c, job_id: str) -> None:
+        """Fan a durable job final state out to matching subscriptions.
+
+        Must run inside the transaction that persists the final state, so
+        the subscriptions and group rules in effect at that exact moment
+        decide the deliveries, and a notification exists iff the final
+        state is durable.  The UNIQUE(job_id) guard makes a repeated
+        emission attempt harmless; duplicate worker reports never get
+        this far (``_rpc_job_result`` only applies a result once).
+        """
+        row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None or row["status"] not in ("succeeded", "terminated"):
+            return
+        if c.execute(
+            "SELECT 1 FROM notification_events WHERE job_id=?", (job_id,)
+        ).fetchone() is not None:
+            return
+        subs = [
+            s for s in c.execute(
+                "SELECT * FROM subscriptions WHERE state='active'"
+            ).fetchall()
+            if row["group_name"] in json.loads(s["group_set"])
+        ]
+        if not subs:
+            return  # matched nobody: nothing to deliver, now or later
+        seq_row = c.execute(
+            "SELECT value FROM meta WHERE key='notification_seq'"
+        ).fetchone()
+        seq = (json.loads(seq_row["value"]) if seq_row else 0) + 1
+        c.execute(
+            "INSERT INTO meta(key,value) VALUES('notification_seq',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(seq),),
+        )
+        succeeded = row["status"] == "succeeded"
+        notification_id = f"ntf-{uuid.uuid4().hex[:12]}"
+        c.execute(
+            "INSERT INTO notification_events(id,job_id,group_name,outcome,"
+            "result,result_version,terminated_reason,final_at,seq,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                notification_id, job_id, row["group_name"],
+                "succeeded" if succeeded else "terminated",
+                row["result"] if succeeded else None,
+                row["result_version"] if succeeded else None,
+                None if succeeded else row["terminated_reason"],
+                row["completed_at"] if succeeded else row["terminated_at"],
+                seq, now(),
+            ),
+        )
+        for sub in subs:
+            c.execute(
+                "INSERT INTO notification_deliveries(notification_id,"
+                "subscription_id,seq,state,created_at) "
+                "VALUES(?,?,?,'pending',?)",
+                (notification_id, sub["id"], seq, now()),
+            )
+
+    @staticmethod
+    def _gc_notification_in_tx(c, notification_id: str) -> None:
+        """Reclaim a notification's delivery data once nothing can claim it.
+
+        When every delivery is acknowledged or abandoned, no downstream can
+        ever observe the notification again, so the event row and (via
+        cascade) its deliveries are deleted.  The job and its attempts are
+        untouched and stay queryable.
+        """
+        live = c.execute(
+            "SELECT COUNT(*) n FROM notification_deliveries "
+            "WHERE notification_id=? AND state IN ('pending','claimed')",
+            (notification_id,),
+        ).fetchone()["n"]
+        if live == 0:
+            c.execute(
+                "DELETE FROM notification_events WHERE id=?", (notification_id,)
+            )
+
+    @staticmethod
+    def _validate_group_set(groups: object) -> list[str]:
+        if not isinstance(groups, list):
+            raise HTTPException(400, "groups must be a list of group names")
+        cleaned: list[str] = []
+        for g in groups:
+            if not isinstance(g, str) or not g:
+                raise HTTPException(400, "group names must be non-empty strings")
+            if g not in cleaned:
+                cleaned.append(g)
+        return cleaned
+
+    def _subscription_view(self, row) -> dict:
+        d = dict(row)
+        d["groups"] = json.loads(row["group_set"])
+        del d["group_set"]
+        counts = self.db.one(
+            "SELECT "
+            "SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END) pending, "
+            "SUM(CASE WHEN state='claimed' THEN 1 ELSE 0 END) claimed "
+            "FROM notification_deliveries WHERE subscription_id=?",
+            (row["id"],),
+        )
+        d["pending"] = counts["pending"] or 0
+        d["claimed"] = counts["claimed"] or 0
+        return d
+
+    def get_subscription(self, subscription_id: str) -> dict:
+        row = self.db.one(
+            "SELECT * FROM subscriptions WHERE id=?", (subscription_id,)
+        )
+        if row is None:
+            raise HTTPException(404, f"unknown subscription {subscription_id!r}")
+        return self._subscription_view(row)
+
+    def list_subscriptions(self) -> list[dict]:
+        return [
+            self._subscription_view(r)
+            for r in self.db.query(
+                "SELECT * FROM subscriptions ORDER BY created_at, id"
+            )
+        ]
+
+    def create_subscription(self, name: Optional[str], groups: list) -> dict:
+        cleaned = self._validate_group_set(groups)
+        if name is not None and not isinstance(name, str):
+            raise HTTPException(400, "name must be a string")
+        # A fresh id every time: a closed subscription is never reopened,
+        # so re-provisioning the same downstream means creating a new one.
+        sub_id = f"sub-{uuid.uuid4().hex[:12]}"
+
+        def _write(c):
+            c.execute(
+                "INSERT INTO subscriptions(id,name,group_set,state,"
+                "created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (sub_id, name, json.dumps(cleaned), "active", now(), now()),
+            )
+
+        self.db.tx(_write)
+        # No backfill by construction: deliveries are only produced inside
+        # the final-state transaction itself, so jobs that finished before
+        # this moment are invisible to the new subscription.
+        self._log(f"subscription {sub_id} created groups={cleaned}")
+        return self.get_subscription(sub_id)
+
+    def update_subscription_groups(self, subscription_id: str,
+                                   groups: list) -> dict:
+        cleaned = self._validate_group_set(groups)
+
+        def _write(c):
+            row = c.execute(
+                "SELECT * FROM subscriptions WHERE id=?", (subscription_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"unknown subscription {subscription_id!r}")
+            if row["state"] != "active":
+                raise HTTPException(409, "subscription is permanently closed")
+            # Only the rule for FUTURE final states changes: deliveries
+            # already produced stay claimable, and final states the old
+            # rule missed are not backfilled.
+            c.execute(
+                "UPDATE subscriptions SET group_set=?, updated_at=? WHERE id=?",
+                (json.dumps(cleaned), now(), subscription_id),
+            )
+
+        self.db.tx(_write)
+        self._log(f"subscription {subscription_id} groups -> {cleaned}")
+        return self.get_subscription(subscription_id)
+
+    def close_subscription(self, subscription_id: str) -> dict:
+        def _write(c):
+            row = c.execute(
+                "SELECT * FROM subscriptions WHERE id=?", (subscription_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"unknown subscription {subscription_id!r}")
+            if row["state"] != "active":
+                return  # closing is idempotent; the subscription stays closed
+            c.execute(
+                "UPDATE subscriptions SET state='closed', updated_at=?, "
+                "closed_at=? WHERE id=?",
+                (now(), now(), subscription_id),
+            )
+            # Remaining deliveries and the claim eligibility are abandoned;
+            # every other subscription keeps its own copies untouched.
+            affected = [
+                r["notification_id"]
+                for r in c.execute(
+                    "SELECT DISTINCT notification_id FROM notification_deliveries "
+                    "WHERE subscription_id=? AND state IN ('pending','claimed')",
+                    (subscription_id,),
+                ).fetchall()
+            ]
+            c.execute(
+                "UPDATE notification_deliveries SET state='abandoned' "
+                "WHERE subscription_id=? AND state IN ('pending','claimed')",
+                (subscription_id,),
+            )
+            for nid in affected:
+                ManagerService._gc_notification_in_tx(c, nid)
+
+        self.db.tx(_write)
+        self._log(f"subscription {subscription_id} closed")
+        return self.get_subscription(subscription_id)
+
+    def claim_notifications(self, subscription_id: str,
+                            limit: Optional[int],
+                            lease_seconds: Optional[int]) -> dict:
+        """Hand out a bounded batch of this subscription's notifications.
+
+        Each claimed delivery gets a fresh single-use credential and a
+        lease; while the lease is valid no other consumer of the same
+        subscription can claim that notification, but every other
+        notification remains claimable.  An expired lease makes the
+        delivery claimable again under the SAME notification id and a NEW
+        credential.  Everything is committed before the reply is produced,
+        so a management-service restart cannot lose a claim.
+        """
+        limit = 10 if limit is None else limit
+        lease = 30 if lease_seconds is None else lease_seconds
+        if not 1 <= limit <= MAX_CLAIM_BATCH:
+            raise HTTPException(
+                400, f"limit must be between 1 and {MAX_CLAIM_BATCH}"
+            )
+        if not 1 <= lease <= MAX_CLAIM_LEASE_SECONDS:
+            raise HTTPException(
+                400,
+                f"lease_seconds must be between 1 and {MAX_CLAIM_LEASE_SECONDS}",
+            )
+        claims: list[dict] = []
+
+        def _write(c):
+            row = c.execute(
+                "SELECT * FROM subscriptions WHERE id=?", (subscription_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"unknown subscription {subscription_id!r}")
+            if row["state"] != "active":
+                raise HTTPException(409, "subscription is permanently closed")
+            now_ts = now()
+            # Only this subscription's claimable rows are touched (indexed
+            # by subscription_id): never a scan over the jobs table or over
+            # other subscriptions' backlog.  Oldest final state first.
+            rows = c.execute(
+                "SELECT d.notification_id AS nid, e.job_id, e.group_name, "
+                "e.outcome, e.result, e.result_version, e.terminated_reason, "
+                "e.final_at "
+                "FROM notification_deliveries d "
+                "JOIN notification_events e ON e.id = d.notification_id "
+                "WHERE d.subscription_id=? AND (d.state='pending' "
+                "OR (d.state='claimed' AND d.claim_expires_at<=?)) "
+                "ORDER BY d.seq LIMIT ?",
+                (subscription_id, now_ts, limit),
+            ).fetchall()
+            for r in rows:
+                token = secrets.token_hex(16)
+                expires = now_ts + lease
+                c.execute(
+                    "UPDATE notification_deliveries SET state='claimed', "
+                    "claim_token=?, claimed_at=?, claim_expires_at=? "
+                    "WHERE notification_id=? AND subscription_id=?",
+                    (token, now_ts, expires, r["nid"], subscription_id),
+                )
+                claims.append({
+                    "notification_id": r["nid"],
+                    "job_id": r["job_id"],
+                    "group": r["group_name"],
+                    "outcome": r["outcome"],
+                    "result": r["result"],
+                    "result_version": r["result_version"],
+                    "terminated_reason": r["terminated_reason"],
+                    "final_at": r["final_at"],
+                    "claim_token": token,
+                    "claim_expires_at": expires,
+                })
+
+        self.db.tx(_write)
+        return {"subscription_id": subscription_id, "claims": claims}
+
+    def ack_notification(self, subscription_id: str, notification_id: str,
+                         claim_token: str) -> dict:
+        """Settle one claimed delivery; the reply says whether it worked.
+
+        Only the exact, still-valid credential of THIS subscription's
+        current claim can ack the delivery.  Expired, already-used, or
+        foreign credentials change nothing and are reported as such, so a
+        downstream can always tell whether its acknowledgement counted.
+        """
+        verdict: dict = {}
+
+        def _write(c):
+            row = c.execute(
+                "SELECT * FROM subscriptions WHERE id=?", (subscription_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"unknown subscription {subscription_id!r}")
+            if row["state"] != "active":
+                raise HTTPException(409, "subscription is permanently closed")
+            d = c.execute(
+                "SELECT * FROM notification_deliveries "
+                "WHERE notification_id=? AND subscription_id=?",
+                (notification_id, subscription_id),
+            ).fetchone()
+            if d is None:
+                # Never delivered to this subscription, or already fully
+                # settled and reclaimed.
+                verdict.update(acked=False, reason="unknown_notification")
+                return
+            if d["state"] == "acked":
+                # A credential that already acked this delivery changes
+                # nothing; the distinct reason lets a retried ack (lost
+                # reply) be told apart from a genuinely foreign token.
+                ok = d["claim_token"] == claim_token
+                verdict.update(acked=ok,
+                               reason="already_acked" if ok else "stale_token")
+                return
+            if d["state"] != "claimed":
+                verdict.update(acked=False, reason="not_claimed")
+                return
+            if d["claim_token"] != claim_token:
+                # Expired-and-reclaimed, already used, or another
+                # subscription's credential: no state change.
+                verdict.update(acked=False, reason="stale_token")
+                return
+            if d["claim_expires_at"] <= now():
+                verdict.update(acked=False, reason="expired")
+                return
+            c.execute(
+                "UPDATE notification_deliveries SET state='acked', acked_at=? "
+                "WHERE notification_id=? AND subscription_id=?",
+                (now(), notification_id, subscription_id),
+            )
+            ManagerService._gc_notification_in_tx(c, notification_id)
+            verdict.update(acked=True, reason="acked")
+
+        self.db.tx(_write)
+        return {"notification_id": notification_id, **verdict}
 
     def _grant_and_notify(self) -> list[tuple[str, str]]:
         grants: list[tuple[str, str]] = []
@@ -2072,6 +2448,58 @@ def create_app(service: ManagerService) -> FastAPI:
     @app.get("/jobs/{job_id}")
     def get_job(job_id: str):
         return service.get_job(job_id)
+
+    # ---- job-final-state notifications (pull subscriptions) ------------
+    @app.post("/subscriptions", status_code=201)
+    def create_subscription(body: SubscriptionBody):
+        """Create a pull subscription for a set of business groups.
+
+        The id is always fresh (a closed subscription is never reopened)
+        and jobs that finished before this call are never backfilled."""
+        return service.create_subscription(body.name, body.groups)
+
+    @app.get("/subscriptions")
+    def list_subscriptions():
+        return service.list_subscriptions()
+
+    @app.get("/subscriptions/{subscription_id}")
+    def get_subscription(subscription_id: str):
+        return service.get_subscription(subscription_id)
+
+    @app.put("/subscriptions/{subscription_id}/groups")
+    def update_subscription_groups(subscription_id: str,
+                                   body: SubscriptionGroupsBody):
+        """Replace the group set.  Applies to future final states only:
+        pending deliveries stay claimable, missed ones are not backfilled."""
+        return service.update_subscription_groups(subscription_id, body.groups)
+
+    @app.post("/subscriptions/{subscription_id}/close")
+    def close_subscription(subscription_id: str):
+        """Permanently close: remaining deliveries are abandoned and the
+        subscription loses claim eligibility; other subscriptions are
+        unaffected.  Idempotent."""
+        return service.close_subscription(subscription_id)
+
+    @app.post("/subscriptions/{subscription_id}/claims")
+    def claim_notifications(subscription_id: str, body: Optional[ClaimBody] = None):
+        """Claim up to ``limit`` notifications (oldest final state first).
+
+        Each item carries a single-use ``claim_token`` and its absolute
+        ``claim_expires_at``; expired claims become claimable again with
+        the same notification id and a new token."""
+        body = body or ClaimBody()
+        return service.claim_notifications(
+            subscription_id, body.limit, body.lease_seconds
+        )
+
+    @app.post("/subscriptions/{subscription_id}/acks")
+    def ack_notification(subscription_id: str, body: AckBody):
+        """Acknowledge one claimed notification.  The ``acked`` flag and
+        ``reason`` in the reply tell the downstream whether the
+        acknowledgement took effect."""
+        return service.ack_notification(
+            subscription_id, body.notification_id, body.claim_token
+        )
 
     @app.get("/switches")
     def switches():
